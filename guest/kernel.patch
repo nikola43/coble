@@ -996,3 +996,457 @@ diff --color -u -r a/kernel/sched/fair.c b/kernel/sched/fair.c
  	set_task_max_allowed_capacity(p);
  }
  
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -2707,9 +2707,12 @@
+ 			putback_movable_pages(&cc->migratepages);
+ 			/*
+ 			 * migrate_pages() may return -ENOMEM when scanners meet
+-			 * and we want compact_finished() to detect it
++			 * and we want compact_finished() to detect it. A large
++			 * folio that finds no place is no reason to end the
++			 * compaction of all memory: the next ones may be smaller.
+ 			 */
+-			if (err == -ENOMEM && !compact_scanners_met(cc)) {
++			if (err == -ENOMEM && !compact_scanners_met(cc) &&
++			    !is_via_compact_memory(cc->order)) {
+ 				ret = COMPACT_CONTENDED;
+ 				goto out;
+ 			}
+--- a/mm/memblock.c
++++ b/mm/memblock.c
+@@ -899,11 +899,6 @@
+ {
+ 	unsigned long pages = 0, pfn;
+ 
+-	if (deferred_pages_enabled()) {
+-		WARN(1, "Cannot free reserved memory because of deferred initialization of the memory map");
+-		return 0;
+-	}
+-
+ 	for_each_valid_pfn(pfn, PFN_UP(start), PFN_DOWN(end)) {
+ 		struct page *page = pfn_to_page(pfn);
+ 		void *direct_map_addr;
+@@ -948,7 +943,11 @@
+ 		end_pa = __pa(end - 1) + 1;
+ 	}
+ 
+-	if (IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK)) {
++	/*
++	 * What is free here gets its struct pages from deferred_grow_zone() one
++	 * day. These pages have theirs, so they stay reserved in this list.
++	 */
++	if (IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK) && !deferred_pages_enabled()) {
+ 		if (start_pa < end_pa)
+ 			memblock_remove_range(&memblock.reserved,
+ 					      start_pa, end_pa - start_pa);
+@@ -995,7 +994,8 @@
+ 
+ 	kmemleak_free_part_phys(base, size);
+ 
+-	if (!slab_is_available() || IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK))
++	if (!slab_is_available() || (IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK) &&
++				     !deferred_pages_enabled()))
+ 		ret = memblock_remove_range(&memblock.reserved, base, size);
+ 
+ 	if (slab_is_available())
+--- a/mm/mm_init.c
++++ b/mm/mm_init.c
+@@ -1912,7 +1912,7 @@
+ }
+ 
+ #ifdef CONFIG_DEFERRED_STRUCT_PAGE_INIT
+-static void __init deferred_free_pages(unsigned long pfn,
++static void __meminit deferred_free_pages(unsigned long pfn,
+ 		unsigned long nr_pages)
+ {
+ 	struct page *page;
+@@ -1938,22 +1938,12 @@
+ 		__free_pages_core(page + i, 0, MEMINIT_EARLY);
+ }
+ 
+-/* Completion tracking for deferred_init_memmap() threads */
+-static atomic_t pgdat_init_n_undone __initdata;
+-static __initdata DECLARE_COMPLETION(pgdat_init_all_done_comp);
+-
+-static inline void __init pgdat_init_report_one_done(void)
+-{
+-	if (atomic_dec_and_test(&pgdat_init_n_undone))
+-		complete(&pgdat_init_all_done_comp);
+-}
+-
+ /*
+  * Initialize struct pages.  We minimize pfn page lookups and scheduler checks
+  * by performing it only once every MAX_ORDER_NR_PAGES.
+  * Return number of pages initialized.
+  */
+-static unsigned long __init deferred_init_pages(struct zone *zone,
++static unsigned long __meminit deferred_init_pages(struct zone *zone,
+ 		unsigned long pfn, unsigned long end_pfn)
+ {
+ 	int nid = zone_to_nid(zone);
+@@ -1979,9 +1969,9 @@
+  * In order to try and improve CPU cache locality we have the loop broken along
+  * max page order boundaries.
+  */
+-static unsigned long __init
++static unsigned long __meminit
+ deferred_init_memmap_chunk(unsigned long start_pfn, unsigned long end_pfn,
+-			   struct zone *zone, bool can_resched)
++			   struct zone *zone)
+ {
+ 	int nid = zone_to_nid(zone);
+ 	unsigned long nr_pages = 0;
+@@ -2007,92 +1997,13 @@
+ 
+ 			spfn = chunk_end;
+ 
+-			if (can_resched)
+-				cond_resched();
+-			else
+-				touch_nmi_watchdog();
++			touch_nmi_watchdog();
+ 		}
+ 	}
+ 
+ 	return nr_pages;
+ }
+ 
+-static void __init
+-deferred_init_memmap_job(unsigned long start_pfn, unsigned long end_pfn,
+-			 void *arg)
+-{
+-	struct zone *zone = arg;
+-
+-	deferred_init_memmap_chunk(start_pfn, end_pfn, zone, true);
+-}
+-
+-static unsigned int __init
+-deferred_page_init_max_threads(const struct cpumask *node_cpumask)
+-{
+-	return max(cpumask_weight(node_cpumask), 1U);
+-}
+-
+-/* Initialise remaining memory on a node */
+-static int __init deferred_init_memmap(void *data)
+-{
+-	pg_data_t *pgdat = data;
+-	const struct cpumask *cpumask = cpumask_of_node(pgdat->node_id);
+-	int max_threads = deferred_page_init_max_threads(cpumask);
+-	unsigned long first_init_pfn, last_pfn, flags;
+-	unsigned long start = jiffies;
+-	struct zone *zone;
+-
+-	/* Bind memory initialisation thread to a local node if possible */
+-	if (!cpumask_empty(cpumask))
+-		set_cpus_allowed_ptr(current, cpumask);
+-
+-	pgdat_resize_lock(pgdat, &flags);
+-	first_init_pfn = pgdat->first_deferred_pfn;
+-	if (first_init_pfn == ULONG_MAX) {
+-		pgdat_resize_unlock(pgdat, &flags);
+-		pgdat_init_report_one_done();
+-		return 0;
+-	}
+-
+-	/* Sanity check boundaries */
+-	BUG_ON(pgdat->first_deferred_pfn < pgdat->node_start_pfn);
+-	BUG_ON(pgdat->first_deferred_pfn > pgdat_end_pfn(pgdat));
+-	pgdat->first_deferred_pfn = ULONG_MAX;
+-
+-	/*
+-	 * Once we unlock here, the zone cannot be grown anymore, thus if an
+-	 * interrupt thread must allocate this early in boot, zone must be
+-	 * pre-grown prior to start of deferred page initialization.
+-	 */
+-	pgdat_resize_unlock(pgdat, &flags);
+-
+-	/* Only the highest zone is deferred */
+-	zone = pgdat->node_zones + pgdat->nr_zones - 1;
+-	last_pfn = SECTION_ALIGN_UP(zone_end_pfn(zone));
+-
+-	struct padata_mt_job job = {
+-		.thread_fn   = deferred_init_memmap_job,
+-		.fn_arg      = zone,
+-		.start       = first_init_pfn,
+-		.size        = last_pfn - first_init_pfn,
+-		.align       = PAGES_PER_SECTION,
+-		.min_chunk   = PAGES_PER_SECTION,
+-		.max_threads = max_threads,
+-		.numa_aware  = false,
+-	};
+-
+-	padata_do_multithreaded(&job);
+-
+-	/* Sanity check that the next zone really is unpopulated */
+-	WARN_ON(pgdat->nr_zones < MAX_NR_ZONES && populated_zone(++zone));
+-
+-	pr_info("node %d deferred pages initialised in %ums\n",
+-		pgdat->node_id, jiffies_to_msecs(jiffies - start));
+-
+-	pgdat_init_report_one_done();
+-	return 0;
+-}
+-
+ /*
+  * If this zone has deferred pages, try to grow it by initializing enough
+  * deferred pages to satisfy the allocation specified by order, rounded up to
+@@ -2104,16 +2015,15 @@
+  * when we grow less than requested, to let the caller decide if there are
+  * enough pages to satisfy the allocation.
+  */
+-bool __init deferred_grow_zone(struct zone *zone, unsigned int order)
++bool __meminit deferred_grow_zone(struct zone *zone, unsigned int order)
+ {
+ 	unsigned long nr_pages_needed = SECTION_ALIGN_UP(1 << order);
+ 	pg_data_t *pgdat = zone->zone_pgdat;
+ 	unsigned long first_deferred_pfn = pgdat->first_deferred_pfn;
+-	unsigned long spfn, epfn, flags;
++	unsigned long spfn, epfn, end_pfn, flags;
+ 	unsigned long nr_pages = 0;
+ 
+-	/* Only the last zone may have deferred pages */
+-	if (zone_end_pfn(zone) != pgdat_end_pfn(pgdat))
++	if (first_deferred_pfn == ULONG_MAX)
+ 		return false;
+ 
+ 	pgdat_resize_lock(pgdat, &flags);
+@@ -2127,6 +2037,14 @@
+ 		return true;
+ 	}
+ 
++	/* Only the last zone with memory of this node has deferred pages. */
++	if (!zone_spans_pfn(zone, first_deferred_pfn - 1)) {
++		pgdat_resize_unlock(pgdat, &flags);
++		return false;
++	}
++	/* Device memory may have been added behind it. */
++	end_pfn = min(pgdat_end_pfn(pgdat), PFN_DOWN(memblock_end_of_DRAM()));
++
+ 	/*
+ 	 * Initialize at least nr_pages_needed in section chunks.
+ 	 * If a section has less free memory than nr_pages_needed, the next
+@@ -2136,9 +2054,9 @@
+ 	 * allocations.
+ 	 */
+ 	for (spfn = first_deferred_pfn, epfn = SECTION_ALIGN_UP(spfn + 1);
+-	     nr_pages < nr_pages_needed && spfn < zone_end_pfn(zone);
++	     nr_pages < nr_pages_needed && spfn < end_pfn;
+ 	     spfn = epfn, epfn += PAGES_PER_SECTION) {
+-		nr_pages += deferred_init_memmap_chunk(spfn, epfn, zone, false);
++		nr_pages += deferred_init_memmap_chunk(spfn, epfn, zone);
+ 	}
+ 
+ 	/*
+@@ -2147,14 +2065,60 @@
+ 	 * the rest of the zone has already been handed to
+ 	 * deferred_init_memmap_chunk() and nothing is left to initialize.
+ 	 */
+-	pgdat->first_deferred_pfn =
+-		spfn < zone_end_pfn(zone) ? spfn : ULONG_MAX;
++	/* These have been counted as free ever since page_alloc_init_late(). */
++	if (deferred_later) {
++		WRITE_ONCE(deferred_later, deferred_later - nr_pages);
++		__mod_zone_page_state(zone, NR_FREE_PAGES, -(long)nr_pages);
++		atomic_long_sub(nr_pages, &zone->managed_pages);
++		/* Who sees the new end of the zone also sees its struct pages. */
++		smp_store_release(&zone->spanned_pages,
++				  min(spfn, end_pfn) - zone->zone_start_pfn);
++	}
++	pgdat->first_deferred_pfn = spfn < end_pfn ? spfn : ULONG_MAX;
+ 
+ 	pgdat_resize_unlock(pgdat, &flags);
+ 
+ 	return nr_pages > 0;
+ }
+ 
++/*
++ * The system is up. What has no struct pages yet gets them when a zone runs low,
++ * see get_page_from_freelist(). Until then nothing may look at them, so the zone
++ * ends before them, as if that memory was to be added later. Its pages count as
++ * free, so that all limits and statistics are what they would be without this.
++ */
++static void __init deferred_keep_rest(pg_data_t *pgdat)
++{
++	struct zone *zone = pgdat->node_zones + pgdat->nr_zones - 1;
++	unsigned long first, flags, nr_pages = 0;
++	phys_addr_t start, end;
++	u64 i;
++
++	/* The end of a zone without holes can move without another look. */
++	if (zone->present_pages != zone->spanned_pages)
++		while (deferred_grow_zone(zone, MAX_PAGE_ORDER))
++			cond_resched();
++
++	pgdat_resize_lock(pgdat, &flags);
++	first = pgdat->first_deferred_pfn;
++	if (first != ULONG_MAX) {
++		for_each_free_mem_range(i, pgdat->node_id, 0, &start, &end, NULL) {
++			unsigned long spfn = max(PFN_UP(start), first);
++			unsigned long epfn = PFN_DOWN(end);
++
++			if (spfn < epfn)
++				nr_pages += epfn - spfn;
++		}
++		atomic_long_add(nr_pages, &zone->managed_pages);
++		__mod_zone_page_state(zone, NR_FREE_PAGES, nr_pages);
++		zone->spanned_pages = first - zone->zone_start_pfn;
++		WRITE_ONCE(deferred_later, deferred_later + nr_pages);
++	}
++	pgdat_resize_unlock(pgdat, &flags);
++	pr_info("node %d: struct pages for %lu MB follow when needed\n",
++		pgdat->node_id, nr_pages >> (20 - PAGE_SHIFT));
++}
++
+ #endif /* CONFIG_DEFERRED_STRUCT_PAGE_INIT */
+ 
+ #ifdef CONFIG_CMA
+@@ -2243,20 +2207,8 @@
+ 
+ #ifdef CONFIG_DEFERRED_STRUCT_PAGE_INIT
+ 
+-	/* There will be num_node_state(N_MEMORY) threads */
+-	atomic_set(&pgdat_init_n_undone, num_node_state(N_MEMORY));
+-	for_each_node_state(nid, N_MEMORY) {
+-		kthread_run(deferred_init_memmap, NODE_DATA(nid), "pgdatinit%d", nid);
+-	}
+-
+-	/* Block until all are initialised */
+-	wait_for_completion(&pgdat_init_all_done_comp);
+-
+-	/*
+-	 * We initialized the rest of the deferred pages.  Permanently disable
+-	 * on-demand struct page initialization.
+-	 */
+-	static_branch_disable(&deferred_pages);
++	for_each_node_state(nid, N_MEMORY)
++		deferred_keep_rest(NODE_DATA(nid));
+ 
+ 	/* Reinit limits that are based on free pages after the kernel is up */
+ 	files_maxfiles_init();
+--- a/mm/mm_init.h
++++ b/mm/mm_init.h
+@@ -62,8 +62,10 @@
+ 	return static_branch_unlikely(&deferred_pages);
+ }
+ 
+-bool __init deferred_grow_zone(struct zone *zone, unsigned int order);
++bool deferred_grow_zone(struct zone *zone, unsigned int order);
++extern unsigned long deferred_later;
+ #else
++#define deferred_later 0UL
+ static inline bool deferred_pages_enabled(void)
+ {
+ 	return false;
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -307,28 +307,41 @@
+ 
+ #ifdef CONFIG_DEFERRED_STRUCT_PAGE_INIT
+ /*
+- * During boot we initialize deferred pages on-demand, as needed, but once
+- * page_alloc_init_late() has finished, the deferred pages are all initialized,
+- * and we can permanently disable that path.
++ * A virtual machine may never need all of its memory, and what it does not
++ * touch costs the host nothing. So deferred pages are initialized on demand,
++ * not only during boot.
+  */
+ DEFINE_STATIC_KEY_TRUE(deferred_pages);
+ 
+ /*
+- * deferred_grow_zone() is __init, but it is called from
+- * get_page_from_freelist() during early boot until deferred_pages permanently
+- * disables this call. This is why we have refdata wrapper to avoid warning,
+- * and to ensure that the function body gets unloaded.
++ * Free pages that have no struct pages yet, once the system is up.
++ * NR_FREE_PAGES and managed_pages include them.
+  */
+-static bool __ref
+-_deferred_grow_zone(struct zone *zone, unsigned int order)
++unsigned long deferred_later;
++
++static bool _deferred_grow_zone(struct zone *zone, unsigned int order)
+ {
+ 	return deferred_grow_zone(zone, order);
+ }
++
++/* Is it time for more, before the free lists run empty and get mixed up? */
++static inline bool deferred_zone_low(struct zone *zone)
++{
++	unsigned long later = READ_ONCE(deferred_later);
++
++	return later && zone_page_state(zone, NR_FREE_PAGES) <
++			later + high_wmark_pages(zone);
++}
+ #else
+ static inline bool _deferred_grow_zone(struct zone *zone, unsigned int order)
+ {
+ 	return false;
+ }
++
++static inline bool deferred_zone_low(struct zone *zone)
++{
++	return false;
++}
+ #endif /* CONFIG_DEFERRED_STRUCT_PAGE_INIT */
+ 
+ /* Return a pointer to the bitmap storing bits affecting a block of pages */
+@@ -3922,6 +3935,10 @@
+ 
+ 		cond_accept_memory(zone, order, alloc_flags);
+ 
++		if (deferred_pages_enabled() && deferred_zone_low(zone) &&
++		    !(alloc_flags & ALLOC_NOLOCK))
++			_deferred_grow_zone(zone, order);
++
+ 		/*
+ 		 * Detect whether the number of free pages is below high
+ 		 * watermark.  If so, we will decrease pcp->high and free
+@@ -3952,7 +3969,8 @@
+ 			 * Watermark failed for this zone, but see if we can
+ 			 * grow this zone if it contains deferred pages.
+ 			 */
+-			if (deferred_pages_enabled()) {
++			if (deferred_pages_enabled() &&
++			    !(alloc_flags & ALLOC_NOLOCK)) {
+ 				if (_deferred_grow_zone(zone, order))
+ 					goto try_this_zone;
+ 			}
+@@ -3986,7 +4004,8 @@
+ 				goto try_this_zone;
+ 
+ 			/* Try again if zone has deferred pages */
+-			if (deferred_pages_enabled()) {
++			if (deferred_pages_enabled() &&
++			    !(alloc_flags & ALLOC_NOLOCK)) {
+ 				if (_deferred_grow_zone(zone, order))
+ 					goto try_this_zone;
+ 			}
+@@ -5425,14 +5444,7 @@
+ 
+ static inline bool alloc_nolock_allowed(void)
+ {
+-	if (!can_spin_trylock())
+-		return false;
+-
+-	/* Bailout, since _deferred_grow_zone() needs to take a lock */
+-	if (deferred_pages_enabled())
+-		return false;
+-
+-	return true;
++	return can_spin_trylock();
+ }
+ 
+ /*
+@@ -7657,6 +7669,11 @@
+ 		/* A rebuild may have shifted an ineligible zone into this slot. */
+ 		if (unlikely(check_retry_zonelist(zonelist_cookie)))
+ 			goto retry;
++
++		/* The search goes by address, so all pages have to be there. */
++		while (deferred_pages_enabled() &&
++		       _deferred_grow_zone(zone, MAX_PAGE_ORDER))
++			cond_resched();
+ 
+ 		spin_lock_irqsave(&zone->lock, flags);
+ 

@@ -88,7 +88,7 @@ impl Config {
     }
 
     /// Values end up on the kernel command line and in the guest's config file.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         self.octets()?;
         for share in &self.shares {
             if !share.starts_with('/') || share.contains('\n') || share == "/" {

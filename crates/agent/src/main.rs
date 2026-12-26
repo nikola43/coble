@@ -10,7 +10,7 @@ use std::{
     ffi::{CString, OsStr},
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Write},
-    net::{TcpStream, UdpSocket},
+    net::{Shutdown, TcpStream, UdpSocket},
     os::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{ffi::OsStrExt, fs::MetadataExt, net::UnixStream, process::CommandExt},
@@ -40,6 +40,9 @@ static EXITS: Mutex<BTreeMap<i32, Sender<i32>>> = Mutex::new(BTreeMap::new());
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn main() {
+    if std::env::args().next().is_some_and(|name| name.ends_with("/socat")) {
+        return socat();
+    }
     // SAFETY: no other thread exists yet. The kernel starts PID 1 without a PATH.
     unsafe { std::env::set_var("PATH", PATH) };
     // PID 1 exiting panics the kernel, and `panic=-1` turns that into a VM exit the host reports.
@@ -79,6 +82,27 @@ fn log(what: &str) {
 // ---------------------------------------------------------------------------------------------
 // Boot
 
+/// `kubectl port-forward` ends in `socat - TCP4:localhost:80`, run in the network of the pod. The image of
+/// k3s has no such program, so the app mounts this one there under that name.
+fn socat() {
+    let target = std::env::args().nth(2).unwrap_or_default();
+    let port = target.rsplit(':').next().and_then(|p| p.parse().ok());
+    let run = || -> io::Result<()> {
+        let port: u16 = port.ok_or(io::ErrorKind::InvalidInput)?;
+        let program = TcpStream::connect(("127.0.0.1", port))?;
+        let mut there = program.try_clone()?;
+        thread::spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut there);
+            let _ = there.shutdown(Shutdown::Write);
+        });
+        io::copy(&mut &program, &mut io::stdout().lock()).map(drop)
+    };
+    if let Err(e) = run() {
+        eprintln!("{target}: {e}");
+        std::process::exit(1);
+    }
+}
+
 fn boot() -> io::Result<()> {
     mount("devtmpfs", "/dev", "devtmpfs", 0, "")?;
     mount("proc", "/proc", "proc", 0, "")?;
@@ -96,6 +120,8 @@ fn boot() -> io::Result<()> {
         0,
         "lowerdir=/lower,upperdir=/rw/up,workdir=/rw/work",
     )?;
+    // Here is this program, `init`, for a container that needs it: see `socat`.
+    mount("/", "/new/usr/libexec/coble", "", libc::MS_BIND, "")?;
     mount("/dev", "/new/dev", "", libc::MS_MOVE, "")?;
     mount("/proc", "/new/proc", "", libc::MS_MOVE, "")?;
     std::env::set_current_dir("/new")?;
@@ -337,7 +363,7 @@ fn wait_for(path: &str) {
 }
 
 /// Gives memory back to the Mac that the VM only uses to cache files: what nobody read lately, half a
-/// minute after the last file came in, and most of the rest once all has been idle for five.
+/// minute after the last file came in, and most of the rest once all has been idle for one.
 // ponytail: all at once. In steps guided by /proc/pressure/memory (off now, `psi=1` turns it on), if a
 // workload has to read much again.
 fn trim() {
@@ -359,7 +385,7 @@ fn trim() {
         };
         busy = ticks;
         let surplus = match (quiet, idle) {
-            (_, 30) => (kb("Active(file):") + kb("Inactive(file):")).saturating_sub(KEEP),
+            (_, 6) => (kb("Active(file):") + kb("Inactive(file):")).saturating_sub(KEEP),
             (3, _) => kb("Inactive(file):"),
             _ => continue,
         };
