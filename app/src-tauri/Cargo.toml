@@ -1,0 +1,32 @@
+[package]
+name = "coble-app"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+# Its own workspace: the engine never waits for the app's build, or the other way round.
+[workspace]
+
+[build-dependencies]
+tauri-build = { version = "2", default-features = false }
+
+[dependencies]
+libc = "0.2"
+# All three are in Tauri's tree already. For the few things that Tauri does not offer.
+objc2 = { version = "0.6", default-features = false }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSWindow"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSUserDefaults"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2.13.0", default-features = false, features = ["wry", "compression", "custom-protocol", "tray-icon", "image-png", "macos-private-api"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt", "sync", "time"] }
+
+[profile.dev]
+debug = false
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

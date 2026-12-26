@@ -1,0 +1,998 @@
+diff --color -u -r a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+--- a/arch/arm64/kernel/process.c	2026-12-23 13:15:17
++++ b/arch/arm64/kernel/process.c	2026-12-23 20:52:34
+@@ -461,11 +461,6 @@
+ 		if (system_supports_poe())
+ 			p->thread.por_el0 = read_sysreg_s(SYS_POR_EL0);
+ 
+-#ifdef CONFIG_ARM64_ACTLR_STATE
+-		if (system_has_actlr_state())
+-			p->thread.actlr = read_sysreg(actlr_el1);
+-#endif
+-
+ 		if (stack_start) {
+ 			if (is_compat_thread(task_thread_info(p)))
+ 				childregs->compat_sp = stack_start;
+@@ -798,8 +793,12 @@
+ 	if (!system_has_actlr_state())
+ 		return;
+ 
+-	current->thread.actlr = read_sysreg(actlr_el1);
+-	write_sysreg(next->thread.actlr, actlr_el1);
++	/*
++	 * Only prctl() changes the register, and the task's copy with it. In
++	 * a virtual machine every access is a trip to the hypervisor.
++	 */
++	if (current->thread.actlr != next->thread.actlr)
++		write_sysreg(next->thread.actlr, actlr_el1);
+ }
+ #else
+ static inline void actlr_thread_switch(struct task_struct *next)
+diff --color -u -r a/arch/arm64/kernel/vdso/Makefile b/arch/arm64/kernel/vdso/Makefile
+--- a/arch/arm64/kernel/vdso/Makefile	2026-12-23 20:52:20
++++ b/arch/arm64/kernel/vdso/Makefile	2026-12-23 20:52:34
+@@ -21,7 +21,9 @@
+ # potential future proofing if we end up with internal calls to the exported
+ # routines, as x86 does (see 6f121e548f83 ("x86, vdso: Reimplement vdso.so
+ # preparation in build-time C")).
+-ldflags-y := -shared -soname=linux-vdso.so.1 \
++# musl before 1.2.6 only reads the old hash table. Without it, its programs make a system call for
++# every look at the clock. The default of Debian's linker leaves it out.
++ldflags-y := -shared -soname=linux-vdso.so.1 --hash-style=both \
+ 	     -Bsymbolic --build-id=sha1 -n $(btildflags-y)
+ 
+ ifdef CONFIG_LD_ORPHAN_WARN
+diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
+--- a/fs/fuse/dir.c	2026-12-23 04:54:26
++++ b/fs/fuse/dir.c	2026-12-23 20:52:34
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/pagemap.h>
+ #include <linux/file.h>
++#include <linux/fsnotify.h>
+ #include <linux/fs_context.h>
+ #include <linux/moduleparam.h>
+ #include <linux/sched.h>
+@@ -627,6 +628,10 @@
+ 		return ERR_PTR(-EIO);
+ 
+ 	fc = get_fuse_conn_super(dir->i_sb);
++	/* An exclusive create fails by itself if the name exists. */
++	if (fc->caller_owns &&
++	    !(~flags & (LOOKUP_CREATE | LOOKUP_EXCL)))
++		return NULL;
+ 	epoch = atomic_read(&fc->epoch);
+ 
+ 	locked = fuse_lock_inode(dir);
+@@ -911,7 +916,10 @@
+ 	}
+ 	kfree(forget);
+ 	fuse_dentry_set_epoch(entry, epoch);
+-	d_instantiate(entry, inode);
++	if (d_in_lookup(entry))
++		d_add(entry, inode);
++	else
++		d_instantiate(entry, inode);
+ 	fuse_change_entry_timeout(entry, &outentry);
+ 	fuse_dir_changed(dir);
+ 	err = generic_file_open(inode, file);
+@@ -951,6 +959,19 @@
+ 	if (fuse_is_bad(dir))
+ 		return -EIO;
+ 
++	/* Most files that a program wants to create are new. Try before asking. */
++	if (d_in_lookup(entry) && fc->caller_owns && !fc->no_create &&
++	    flags & O_CREAT) {
++		file->f_mode |= FMODE_CREATED;
++		err = fuse_create_open(idmap, dir, entry, file, flags | O_EXCL,
++				       mode, FUSE_CREATE);
++		if (err == -ENOSYS)
++			fc->no_create = 1;
++		else if (err != -EEXIST || flags & O_EXCL)
++			return err;
++		file->f_mode &= ~FMODE_CREATED;
++	}
++
+ 	if (d_in_lookup(entry)) {
+ 		struct dentry *res = fuse_lookup(dir, entry, 0);
+ 		if (res || d_really_is_positive(entry))
+@@ -1215,6 +1236,7 @@
+ static int fuse_unlink(struct inode *dir, struct dentry *entry)
+ {
+ 	int err;
++	struct fuse_file *ff;
+ 	struct fuse_mount *fm = get_fuse_mount(dir);
+ 	FUSE_ARGS(args);
+ 
+@@ -1227,7 +1249,9 @@
+ 	fuse_set_zero_arg0(&args);
+ 	args.in_args[1].size = entry->d_name.len + 1;
+ 	args.in_args[1].value = entry->d_name.name;
++	ff = fuse_open_before_unlink(entry);
+ 	err = fuse_simple_request(fm, &args);
++	fuse_release_after_unlink(entry, ff);
+ 	if (!err) {
+ 		fuse_dir_changed(dir);
+ 		fuse_entry_unlinked(entry);
+@@ -1265,6 +1289,7 @@
+ 			      unsigned int flags, int opcode, size_t argsize)
+ {
+ 	int err;
++	struct fuse_file *ff;
+ 	struct fuse_rename2_in inarg;
+ 	struct fuse_mount *fm = get_fuse_mount(olddir);
+ 	FUSE_ARGS(args);
+@@ -1281,7 +1306,9 @@
+ 	args.in_args[1].value = oldent->d_name.name;
+ 	args.in_args[2].size = newent->d_name.len + 1;
+ 	args.in_args[2].value = newent->d_name.name;
++	ff = fuse_open_before_unlink(newent);
+ 	err = fuse_simple_idmap_request(idmap, fm, &args);
++	fuse_release_after_unlink(newent, ff);
+ 	if (!err) {
+ 		/* ctime changes */
+ 		fuse_update_ctime(d_inode(oldent));
+@@ -1593,9 +1620,68 @@
+ 		}
+ 	}
+ 
++	if (!err && stat && fc->caller_owns) {
++		stat->uid = current_fsuid();
++		stat->gid = current_fsgid();
++	}
+ 	return err;
+ }
+ 
++/* Whoever changed a file on the host may have moved it as well. */
++void fuse_doubt_names(struct inode *inode)
++{
++	struct dentry *entry;
++
++	spin_lock(&inode->i_lock);
++	for_each_alias(entry, inode)
++		__fuse_dentry_settime(entry, 0);
++	spin_unlock(&inode->i_lock);
++}
++
++/*
++ * Asks what the name means if that is in doubt. If it is another file by now,
++ * fails with ESTALE, and the VFS looks up the path again.
++ */
++int fuse_check_name(struct dentry *entry)
++{
++	struct fuse_entry_out outarg;
++	struct name_snapshot name;
++	struct dentry *parent;
++	struct inode *inode;
++	int err;
++
++	if (d_unhashed(entry) || IS_ROOT(entry) ||
++	    time_after_eq64(fuse_dentry_time(entry), get_jiffies_64()))
++		return 0;
++
++	parent = dget_parent(entry);
++	take_dentry_name_snapshot(&name, entry);
++	err = fuse_lookup_name(entry->d_sb, get_node_id(d_inode(parent)),
++			       &name.name, &outarg, &inode);
++	release_dentry_name_snapshot(&name);
++	dput(parent);
++	if (err && err != -ENOENT)
++		return err;
++	if (inode)
++		iput(inode);
++	if (inode == d_inode(entry)) {
++		fuse_change_entry_timeout(entry, &outarg);
++		return 0;
++	}
++	d_invalidate(entry);
++	return -ESTALE;
++}
++
++/*
++ * Makes sure that this is still the file of that name, and that its attributes
++ * and cached pages are up to date.
++ */
++int fuse_refresh(struct dentry *entry)
++{
++	return fuse_do_getattr(&nop_mnt_idmap, d_inode(entry), NULL, NULL) ?:
++	       fuse_check_name(entry);
++}
++
+ int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask)
+ {
+ 	return fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
+@@ -1753,6 +1839,24 @@
+ 	return fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
+ }
+ 
++/* generic_permission() for a caller that owns the inode */
++static int fuse_owner_permission(struct inode *inode, int mask)
++{
++	struct user_namespace *ns = current_user_ns();
++
++	mask &= MAY_READ | MAY_WRITE | MAY_EXEC;
++	if (!(mask & ~(inode->i_mode >> 6)))
++		return 0;
++	if ((mask & MAY_EXEC) && !S_ISDIR(inode->i_mode) &&
++	    !(inode->i_mode & S_IXUGO))
++		return -EACCES;
++	if ((mask == MAY_READ ||
++	     (S_ISDIR(inode->i_mode) && !(mask & MAY_WRITE))) &&
++	    ns_capable(ns, CAP_DAC_READ_SEARCH))
++		return 0;
++	return ns_capable(ns, CAP_DAC_OVERRIDE) ? 0 : -EACCES;
++}
++
+ /*
+  * Check permission.  The two basic access models of FUSE are:
+  *
+@@ -1779,6 +1883,15 @@
+ 	if (!fuse_allow_current_process(fc))
+ 		return -EACCES;
+ 
++	if (fc->caller_owns) {
++		err = fuse_owner_permission(inode, mask);
++		/* Only a refusal is worth asking for the current mode. */
++		if (err)
++			err = fuse_perm_getattr(inode, mask) ?:
++			      fuse_owner_permission(inode, mask);
++		return err;
++	}
++
+ 	/*
+ 	 * If attributes are needed, refresh them before proceeding
+ 	 */
+@@ -1962,11 +2075,94 @@
+ 	return err;
+ }
+ 
++static void fuse_host_change_notify(struct inode *dir, struct dentry *entry,
++				    struct inode *was, u32 mask)
++{
++	struct inode *now = d_inode(entry);
++	u32 isdir = S_ISDIR((now ?: was ?: dir)->i_mode) && (now || was) ?
++		    FS_ISDIR : 0;
++
++	if (was && was != now)
++		fsnotify_inode(was, FS_DELETE_SELF);
++	if (!now) {
++		if (was || (mask & FS_DELETE))
++			fsnotify_name(FS_DELETE | isdir, was ?: dir,
++				      FSNOTIFY_EVENT_INODE, dir,
++				      &entry->d_name, 0);
++		return;
++	}
++	if (was != now && (was || (mask & FS_CREATE)))
++		fsnotify_dirent(dir, entry,
++				(was ? FS_MOVED_TO : FS_CREATE) | isdir);
++	if ((mask & FS_MODIFY) && !isdir) {
++		fsnotify_dentry(entry, FS_MODIFY);
++		fsnotify_dentry(entry, FS_CLOSE_WRITE);
++	} else if (mask & FS_ATTRIB) {
++		fsnotify_dentry(entry, FS_ATTRIB);
++	}
++}
++
++static long fuse_host_change(struct file *file, const void __user *arg)
++{
++	struct dentry *entry, *parent = file->f_path.dentry;
++	struct inode *was = NULL, *dir = d_inode(parent);
++	struct fuse_conn *fc = get_fuse_conn(dir);
++	struct fuse_host_change change;
++	struct qstr name;
++
++	if (!fc->caller_owns)
++		return -ENOTTY;
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	if (copy_from_user(&change, arg, sizeof(change)))
++		return -EFAULT;
++	name = QSTR_LEN(change.name, strnlen(change.name, NAME_MAX));
++	if (!name.len) {
++		atomic_inc(&fc->epoch);
++		return 0;
++	}
++
++	inode_lock_nested(dir, I_MUTEX_PARENT);
++	fuse_dir_changed(dir);
++	entry = try_lookup_noperm(&name, parent);
++	if (!IS_ERR_OR_NULL(entry)) {
++		if (d_really_is_positive(entry))
++			was = igrab(d_inode(entry));
++		fuse_invalidate_entry_cache(entry);
++		dput(entry);
++	}
++	inode_unlock(dir);
++	if (was) {
++		struct fuse_inode *fi = get_fuse_inode(was);
++
++		/* Outdates the replies that are still on their way. */
++		spin_lock(&fi->lock);
++		fi->attr_version = atomic64_inc_return(&fc->attr_version);
++		spin_unlock(&fi->lock);
++		fuse_invalidate_attr(was);
++		if (S_ISREG(was->i_mode) && change.mask & FS_MODIFY)
++			invalidate_inode_pages2(was->i_mapping);
++	}
++
++	if (fsnotify_sb_has_watchers(dir->i_sb)) {
++		entry = lookup_noperm_unlocked(&name, parent);
++		if (!IS_ERR(entry)) {
++			fuse_host_change_notify(dir, entry, was, change.mask);
++			dput(entry);
++		}
++	}
++	iput(was);
++	return 0;
++}
++
+ static long fuse_dir_ioctl(struct file *file, unsigned int cmd,
+ 			    unsigned long arg)
+ {
+ 	struct fuse_conn *fc = get_fuse_conn(file->f_mapping->host);
+ 
++	if (cmd == FUSE_IOC_HOST_CHANGE)
++		return fuse_host_change(file, (void __user *)arg);
++
+ 	/* FUSE_IOCTL_DIR only supported for API version >= 7.18 */
+ 	if (fc->minor < 18)
+ 		return -ENOTTY;
+@@ -2299,6 +2495,11 @@
+ 	 * Only call invalidate_inode_pages2() after removing
+ 	 * FUSE_NOWRITE, otherwise fuse_launder_folio() would deadlock.
+ 	 */
++	/* Else the new times would hide a change that someone else made. */
++	if (fc->caller_owns && S_ISREG(inode->i_mode) &&
++	    !(outarg.attr.flags & FUSE_ATTR_OWN))
++		invalidate_inode_pages2(mapping);
++
+ 	if ((is_truncate || !is_wb) &&
+ 	    S_ISREG(inode->i_mode) && oldsize != outarg.attr.size) {
+ 		if (outarg.attr.size > oldsize)
+@@ -2340,6 +2541,27 @@
+ 
+ 	if (!fuse_allow_current_process(get_fuse_conn(inode)))
+ 		return -EACCES;
++
++	if (fc->caller_owns) {
++		struct fuse_inode *fi = get_fuse_inode(inode);
++
++		/* tar and cp -p also set the mode that a file already has. */
++		if (!((attr->ia_mode ^ fi->orig_i_mode) & S_IALLUGO) &&
++		    !(READ_ONCE(fi->inval_mask) & STATX_MODE) &&
++		    time_after_eq64(fi->i_time, get_jiffies_64()))
++			attr->ia_valid &= ~ATTR_MODE;
++		if (!(attr->ia_valid &
++		      (ATTR_MODE | ATTR_SIZE | ATTR_ATIME | ATTR_MTIME)))
++			return 0;
++		attr->ia_valid &= ~(ATTR_UID | ATTR_GID);
++
++		/* Nobody could undo it if this cut off the wrong file. */
++		if (attr->ia_valid & ATTR_SIZE && !file) {
++			ret = fuse_refresh(entry);
++			if (ret)
++				return ret;
++		}
++	}
+ 
+ 	if (attr->ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID)) {
+ 		attr->ia_valid &= ~(ATTR_KILL_SUID | ATTR_KILL_SGID |
+diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
+--- a/fs/fuse/file.c	2026-12-23 04:54:26
++++ b/fs/fuse/file.c	2026-12-23 20:52:34
+@@ -109,7 +109,9 @@
+ 
+ 		if (!args) {
+ 			/* Do nothing when server does not implement 'opendir' */
+-		} else if (args->opcode == FUSE_RELEASE && ff->fm->fc->no_open) {
++		} else if (args->opcode == FUSE_RELEASE &&
++			   (ff->fm->fc->no_open ||
++			    (ff->fm->fc->caller_owns && !ff->fh))) {
+ 			fuse_release_end(args, 0);
+ 		} else if (sync) {
+ 			fuse_simple_request(ff->fm, args);
+@@ -130,6 +132,99 @@
+ 	}
+ }
+ 
++/* The server sends the same of the file that it opened. Any change renews it. */
++static u32 fuse_ctime_hash(struct inode *inode)
++{
++	struct timespec64 ctime = inode_get_ctime(inode);
++
++	return ((u32)ctime.tv_nsec * 31 + (u32)ctime.tv_sec * 1021) &
++	       (~0U >> FUSE_OPEN_HASH_SHIFT);
++}
++
++static bool fuse_all_cached(struct inode *inode)
++{
++	return inode->i_mapping->nrpages >=
++	       DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE);
++}
++
++static void fuse_open_work(struct work_struct *work)
++{
++	struct fuse_file *ff = container_of(to_delayed_work(work),
++					    struct fuse_file, open_work);
++	struct fuse_open_out out;
++
++	if (fuse_send_open(ff->fm, ff->nodeid, O_RDONLY, FUSE_OPEN, &out))
++		return;
++	if (!(out.open_flags & FOPEN_KEEP_CACHE))
++		invalidate_inode_pages2(ff->local->i_mapping);
++	WRITE_ONCE(ff->fh, out.fh);
++}
++
++/*
++ * Reading a file that is cached as a whole takes no handle of the server, only
++ * the knowledge that it has not changed, and a getattr costs much less than an
++ * open and a release. The server looks up the file by its node for whatever
++ * else is asked about it with handle 0. That fails once someone deletes the
++ * file on the host, so the server does open a file that stays open.
++ * Returns 1 if the file is open, and 0 if it takes a handle.
++ */
++static int fuse_open_local(struct inode *inode, struct file *file)
++{
++	struct fuse_mount *fm = get_fuse_mount(inode);
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_file *ff;
++	int err;
++
++	if (!fm->fc->caller_owns || !fuse_all_cached(inode) ||
++	    file->f_flags & (O_ACCMODE | O_DIRECT | O_TRUNC))
++		return 0;
++
++	atomic_inc(&fi->local_opens);
++	err = fuse_refresh(file->f_path.dentry);
++	if (err || !fuse_all_cached(inode))
++		goto no;
++	ff = fuse_file_alloc(fm, true);
++	if (!ff)
++		goto no;
++	ff->nodeid = get_node_id(inode);
++	ff->open_flags = FOPEN_KEEP_CACHE | FOPEN_NOFLUSH;
++	ff->local = inode;
++	INIT_DELAYED_WORK(&ff->open_work, fuse_open_work);
++	file->private_data = ff;
++	if (fuse_finish_open(inode, file)) {
++		fuse_file_free(ff);
++		goto no;
++	}
++	schedule_delayed_work(&ff->open_work, HZ);
++	return 1;
++no:
++	atomic_dec(&fi->local_opens);
++	return err;
++}
++
++/*
++ * The server keeps a file that it has open usable when its last name goes. Make
++ * sure that it has this one open if someone here does.
++ */
++struct fuse_file *fuse_open_before_unlink(struct dentry *entry)
++{
++	struct inode *inode = d_inode(entry);
++	struct fuse_file *ff;
++
++	if (!inode || !S_ISREG(inode->i_mode) ||
++	    !atomic_read(&get_fuse_inode(inode)->local_opens))
++		return NULL;
++	ff = fuse_file_open(get_fuse_mount(inode), get_node_id(inode), O_RDONLY,
++			    false);
++	return IS_ERR(ff) ? NULL : ff;
++}
++
++void fuse_release_after_unlink(struct dentry *entry, struct fuse_file *ff)
++{
++	if (ff)
++		fuse_sync_release(get_fuse_inode(d_inode(entry)), ff, O_RDONLY);
++}
++
+ struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
+ 				 unsigned int open_flags, bool isdir)
+ {
+@@ -265,6 +360,17 @@
+ 	if (err)
+ 		return err;
+ 
++	err = fuse_open_local(inode, file);
++	if (err)
++		return min(err, 0);
++
++	/* Nobody could undo it if this emptied the wrong file. */
++	if (fc->caller_owns && is_truncate) {
++		err = fuse_refresh(file->f_path.dentry);
++		if (err)
++			return err;
++	}
++
+ 	if (is_wb_truncate || dax_truncate)
+ 		inode_lock(inode);
+ 
+@@ -281,7 +387,19 @@
+ 	err = fuse_do_open(fm, get_node_id(inode), file, false);
+ 	if (!err) {
+ 		ff = file->private_data;
+-		err = fuse_finish_open(inode, file);
++		if (fc->caller_owns) {
++			if (ff->open_flags >> FUSE_OPEN_HASH_SHIFT !=
++			    fuse_ctime_hash(inode)) {
++				fuse_invalidate_attr(inode);
++				if (!(ff->open_flags & FOPEN_KEEP_CACHE))
++					fuse_doubt_names(inode);
++			}
++			ff->open_flags &= (1U << FUSE_OPEN_HASH_SHIFT) - 1;
++			err = fuse_check_name(file->f_path.dentry);
++			if (err)
++				invalidate_inode_pages2(inode->i_mapping);
++		}
++		err = err ?: fuse_finish_open(inode, file);
+ 		if (err)
+ 			fuse_sync_release(fi, ff, file->f_flags);
+ 		else if (is_truncate)
+@@ -385,7 +503,8 @@
+ 	 * before commencing with fs shutdown doesn't work if submounts are
+ 	 * used.
+ 	 */
+-	fuse_file_put(ff, ff->fm->fc->auto_submounts);
++	fuse_file_put(ff, ff->fm->fc->auto_submounts &&
++			  (isdir || !ff->fm->fc->caller_owns));
+ }
+ 
+ void fuse_release_common(struct file *file, bool isdir)
+@@ -397,7 +516,13 @@
+ static int fuse_release(struct inode *inode, struct file *file)
+ {
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
++	struct fuse_file *ff = file->private_data;
+ 
++	if (ff->local) {
++		cancel_delayed_work_sync(&ff->open_work);
++		atomic_dec(&get_fuse_inode(inode)->local_opens);
++	}
++
+ 	/*
+ 	 * Dirty pages might remain despite write_inode_now() call from
+ 	 * fuse_flush() due to writes racing with the close.
+@@ -1124,13 +1249,21 @@
+ 		.read_ctx = &data
+ 	};
+ 
++	/*
++	 * The caller waits for a small file anyway, and a synchronous request
++	 * completes on this CPU without waking anyone.
++	 */
++	bool wait = fc->caller_owns && readahead_length(rac) <= SZ_128K &&
++		    (!readahead_index(rac) ||
++		     rac->ra->async_size < readahead_count(rac));
++
+ 	if (fuse_is_bad(inode))
+ 		return;
+ 
+ 	iomap_readahead(&fuse_iomap_ops, &ctx, NULL);
+ 	if (data.ia)
+ 		fuse_send_readpages(data.ia, data.file, data.nr_bytes,
+-				    fc->async_read);
++				    fc->async_read && !wait);
+ }
+ 
+ static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
+@@ -1261,6 +1394,18 @@
+ 	if (!err && ia->write.out.size > count)
+ 		err = -EIO;
+ 
++	if (fm->fc->caller_owns && !err && ia->write.out.size == count &&
++	    ia->write.folio_locked && pos + count >= i_size_read(inode)) {
++		struct folio *last = ap->folios[ap->num_folios - 1];
++		struct fuse_folio_desc *desc = &ap->descs[ap->num_folios - 1];
++
++		/* Zeros follow the end of the file. */
++		if (!desc->offset) {
++			folio_zero_segment(last, desc->length, folio_size(last));
++			iomap_folio_mark_uptodate(last);
++		}
++	}
++
+ 	for (i = 0; i < ap->num_folios; i++) {
+ 		struct folio *folio = ap->folios[i];
+ 
+@@ -1901,6 +2046,7 @@
+ 				unsigned int flags)
+ {
+ 	struct fuse_file *ff = in->private_data;
++	int err;
+ 
+ 	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
+ 
+@@ -1908,8 +2054,10 @@
+ 		return copy_splice_read(in, ppos, pipe, len, flags);
+ 	else if (fuse_file_passthrough(ff))
+ 		return fuse_passthrough_splice_read(in, ppos, pipe, len, flags);
+-	else
+-		return filemap_splice_read(in, ppos, pipe, len, flags);
++
++	/* As for read() */
++	err = fuse_update_attributes(file_inode(in), in, STATX_SIZE);
++	return err ?: filemap_splice_read(in, ppos, pipe, len, flags);
+ }
+ 
+ static ssize_t fuse_splice_write(struct pipe_inode_info *pipe, struct file *out,
+@@ -3159,6 +3307,7 @@
+ 	INIT_LIST_HEAD(&fi->queued_writes);
+ 	fi->writectr = 0;
+ 	fi->iocachectr = 0;
++	atomic_set(&fi->local_opens, 0);
+ 	init_waitqueue_head(&fi->page_waitq);
+ 	init_waitqueue_head(&fi->direct_io_waitq);
+ 
+diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
+--- a/fs/fuse/fuse_i.h	2026-12-23 04:54:26
++++ b/fs/fuse/fuse_i.h	2026-12-23 20:52:34
+@@ -165,6 +165,9 @@
+ 
+ 			/** @direct_io_waitq: waitq for direct-io completion */
+ 			wait_queue_head_t direct_io_waitq;
++
++			/** @local_opens: Files opened by fuse_open_local() */
++			atomic_t local_opens;
+ 		};
+ 
+ 		/** @rdc: readdir cache (directory only) */
+@@ -322,6 +325,12 @@
+ 
+ 	/** @flock: Has flock been performed on this file? */
+ 	bool flock:1;
++
++	/** @local: The inode, if fuse_open_local() opened this file */
++	struct inode *local;
++
++	/** @open_work: Tells the server about it */
++	struct delayed_work open_work;
+ };
+ 
+ struct fuse_release_args {
+@@ -414,6 +423,20 @@
+  * is destroyed, when the client device is closed and the last
+  * fuse_mount is destroyed.
+  */
++/* An ioctl on a virtiofs directory, for a guest agent that hears of changes on
++ * the host. An empty name means that anything may have changed. */
++/* In fuse_attr.flags: nobody else changed the file since this client knew it */
++#define FUSE_ATTR_OWN	(1U << 30)
++
++/* The upper bits of fuse_open_out.open_flags: fuse_ctime_hash() of the opened file */
++#define FUSE_OPEN_HASH_SHIFT	8
++
++struct fuse_host_change {
++	__u32	mask;	/* FS_CREATE, FS_DELETE, FS_MODIFY, FS_ATTRIB, as inotify */
++	char	name[NAME_MAX + 1];
++};
++#define FUSE_IOC_HOST_CHANGE	_IOW(229, 64, struct fuse_host_change)
++
+ struct fuse_conn {
+ 	/**
+ 	 * @lock: Lock protecting:
+@@ -643,6 +666,13 @@
+ 	unsigned default_permissions:1;
+ 
+ 	/**
++	 * @caller_owns: Files have no owner of their own: whoever looks at
++	 * one owns it, so only the owner's mode bits count and chown does
++	 * nothing
++	 */
++	unsigned caller_owns:1;
++
++	/**
+ 	 * @allow_other: Allow other than the mounter user to access the
+ 	 * filesystem ?
+ 	 */
+@@ -1122,6 +1152,11 @@
+ void fuse_update_ctime(struct inode *inode);
+ 
+ int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask);
++void fuse_doubt_names(struct inode *inode);
++int fuse_check_name(struct dentry *entry);
++int fuse_refresh(struct dentry *entry);
++struct fuse_file *fuse_open_before_unlink(struct dentry *entry);
++void fuse_release_after_unlink(struct dentry *entry, struct fuse_file *ff);
+ 
+ void fuse_flush_writepages(struct inode *inode);
+ 
+diff --color -u -r a/fs/fuse/inode.c b/fs/fuse/inode.c
+--- a/fs/fuse/inode.c	2026-12-23 10:52:06
++++ b/fs/fuse/inode.c	2026-12-23 20:52:34
+@@ -319,7 +319,7 @@
+ 	struct fuse_inode *fi = get_fuse_inode(inode);
+ 	u32 cache_mask;
+ 	loff_t oldsize;
+-	struct timespec64 old_mtime;
++	struct timespec64 old_mtime, old_ctime;
+ 
+ 	spin_lock(&fi->lock);
+ 	/*
+@@ -347,6 +347,7 @@
+ 	}
+ 
+ 	old_mtime = inode_get_mtime(inode);
++	old_ctime = inode_get_ctime(inode);
+ 	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
+ 				      evict_ctr);
+ 
+@@ -379,7 +380,21 @@
+ 			 */
+ 			if (!timespec64_equal(&old_mtime, &new_mtime))
+ 				inval = true;
++
++			/* Programs can set the mtime, but not the ctime. */
++			if (fc->caller_owns) {
++				struct timespec64 new_ctime = {
++					.tv_sec = attr->ctime,
++					.tv_nsec = attr->ctimensec,
++				};
++
++				inval = !(attr->flags & FUSE_ATTR_OWN) &&
++					(inval || !timespec64_equal(&old_ctime,
++								    &new_ctime));
++			}
+ 		}
++		if (inval && fc->caller_owns)
++			fuse_doubt_names(inode);
+ 
+ 		if (inval)
+ 			invalidate_inode_pages2(inode->i_mapping);
+diff --color -u -r a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
+--- a/fs/fuse/virtio_fs.c	2026-12-23 04:54:26
++++ b/fs/fuse/virtio_fs.c	2026-12-23 20:52:34
+@@ -46,6 +46,9 @@
+ 
+ #define VQ_NAME_LEN	24
+ 
++/* How many requests that nobody waits for may gather before the device hears of them */
++#define VIRTIO_FS_LAZY_MAX	64
++
+ /* Per-virtqueue state */
+ struct virtio_fs_vq {
+ 	spinlock_t lock;
+@@ -54,6 +57,8 @@
+ 	struct list_head queued_reqs;
+ 	struct list_head end_reqs;	/* End these requests */
+ 	struct work_struct dispatch_work;
++	struct delayed_work kick_work;
++	unsigned int unkicked;	/* protected by ->lock */
+ 	struct fuse_dev *fud;
+ 	bool connected;
+ 	bool sync;
+@@ -300,9 +305,37 @@
+ 	virtio_fs_put(vfs);
+ }
+ 
++/*
++ * Nobody waits for a forget or a release. Let them gather for a moment, so that
++ * the device wakes up once for many of them. Returns whether to notify it now.
++ */
++static bool virtio_fs_kick_prepare(struct virtio_fs_vq *fsvq, bool lazy)
++{
++	if (lazy && ++fsvq->unkicked < VIRTIO_FS_LAZY_MAX) {
++		schedule_delayed_work(&fsvq->kick_work, msecs_to_jiffies(10));
++		return false;
++	}
++	fsvq->unkicked = 0;
++	return virtqueue_kick_prepare(fsvq->vq);
++}
++
++static void virtio_fs_kick_work(struct work_struct *work)
++{
++	struct virtio_fs_vq *fsvq = container_of(to_delayed_work(work),
++						 struct virtio_fs_vq, kick_work);
++	bool notify;
++
++	spin_lock(&fsvq->lock);
++	notify = fsvq->unkicked && virtio_fs_kick_prepare(fsvq, false);
++	spin_unlock(&fsvq->lock);
++	if (notify)
++		virtqueue_notify(fsvq->vq);
++}
++
+ static void virtio_fs_drain_queue(struct virtio_fs_vq *fsvq)
+ {
+ 	WARN_ON(fsvq->in_flight < 0);
++	flush_delayed_work(&fsvq->kick_work);
+ 
+ 	/* Wait for requests and synchronous submissions to finish. */
+ 	spin_lock(&fsvq->lock);
+@@ -666,7 +699,7 @@
+ 
+ 	if (!in_flight)
+ 		inc_in_flight_req(fsvq);
+-	notify = virtqueue_kick_prepare(vq);
++	notify = virtio_fs_kick_prepare(fsvq, !in_flight);
+ 	spin_unlock(&fsvq->lock);
+ 
+ 	if (notify)
+@@ -983,6 +1016,7 @@
+ 	INIT_LIST_HEAD(&fsvq->queued_reqs);
+ 	INIT_LIST_HEAD(&fsvq->end_reqs);
+ 	init_completion(&fsvq->in_flight_zero);
++	INIT_DELAYED_WORK(&fsvq->kick_work, virtio_fs_kick_work);
+ 
+ 	if (vq_type == VQ_REQUEST) {
+ 		INIT_WORK(&fsvq->done_work, virtio_fs_requests_done_work);
+@@ -1558,7 +1592,9 @@
+ 	/* Keep the queue alive through notification and inline completion. */
+ 	if (fsvq->sync)
+ 		inc_in_flight_req(fsvq);
+-	notify = virtqueue_kick_prepare(vq);
++	notify = virtio_fs_kick_prepare(fsvq, !fsvq->sync &&
++					(args->opcode == FUSE_RELEASE ||
++					 args->opcode == FUSE_RELEASEDIR));
+ 
+ 	spin_unlock(&fsvq->lock);
+ 
+@@ -1648,7 +1684,6 @@
+ static inline void virtio_fs_ctx_set_defaults(struct fuse_fs_context *ctx)
+ {
+ 	ctx->rootmode = S_IFDIR;
+-	ctx->default_permissions = 1;
+ 	ctx->allow_other = 1;
+ 	ctx->max_read = UINT_MAX;
+ 	ctx->blksize = 512;
+@@ -1761,6 +1796,8 @@
+ 		last = fuse_mount_remove(fm);
+ 		if (last)
+ 			virtio_fs_conn_destroy(fm);
++		else	/* A release in the background holds its inode. */
++			virtio_fs_drain_all_queues(fm->fc->chan->iq.priv);
+ 	}
+ 	kill_anon_super(sb);
+ 	fuse_mount_destroy(fm);
+@@ -1828,6 +1865,7 @@
+ 	fc->release = fuse_free_conn;
+ 	fc->delete_stale = true;
+ 	fc->auto_submounts = true;
++	fc->caller_owns = true;
+ 	fc->sync_fs = true;
+ 	fc->use_pages_for_kvec_io = true;
+ 
+diff --color -u -r a/include/linux/sched.h b/include/linux/sched.h
+--- a/include/linux/sched.h	2026-12-23 13:15:17
++++ b/include/linux/sched.h	2026-12-23 20:52:34
+@@ -871,6 +871,10 @@
+ 	unsigned long			wakee_flip_decay_ts;
+ 	struct task_struct		*last_wakee;
+ 
++	/* CPU time at the first sync wakeup since the last sleep, and how much follows it */
++	u64				wake_exec;
++	u64				wake_tail;
++
+ 	/*
+ 	 * recent_used_cpu is initially set as the last CPU used by a task
+ 	 * that wakes affine another task. Waker/wakee relationships can
+diff --color -u -r a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c	2026-12-23 13:15:17
++++ b/kernel/sched/fair.c	2026-12-23 20:52:34
+@@ -8130,8 +8130,26 @@
+ 	return sched_idle_rq(rq) && !task_has_idle_policy(p);
+ }
+ 
++/*
++ * The host has this many fast cores. If more CPUs than that are busy, some run
++ * on a slow one, and in a VM any of them can be holding a lock. So tasks that
++ * work and wait in turns are woken on the first CPUs only, while fork, exec and
++ * load balancing use all of them. With 32 clients on a database that doubled
++ * the number of queries.
++ */
++static unsigned int wake_cpus __read_mostly = NR_CPUS;
++core_param(wake_cpus, wake_cpus, uint, 0444);
++
++/* A task that may only use the other CPUs is woken there. */
++static bool wakes_on(int cpu, struct task_struct *p)
++{
++	return cpu < wake_cpus || cpumask_first(p->cpus_ptr) >= wake_cpus;
++}
++
+ static int choose_idle_cpu(int cpu, struct task_struct *p)
+ {
++	if (!wakes_on(cpu, p))
++		return 0;
+ 	return available_idle_cpu(cpu) ||
+ 	       choose_sched_idle_rq(cpu_rq(cpu), p);
+ }
+@@ -8419,6 +8437,35 @@
+  * decreased. We remove the task from the rbtree and
+  * update the fair scheduling stats:
+  */
++/*
++ * To wake an idle CPU of a virtual machine takes about 10 us: an exit on this
++ * side, the host's scheduler, an entry on the other. A task that sleeps sooner
++ * than that after it woke another one had better leave it its own CPU. Whether
++ * it does is measured, since many a "sync" waker goes on working.
++ */
++#define WAKE_TAIL_MAX	(16 * NSEC_PER_USEC)
++
++/* The CPU time @curr has used, up to now. An odd value from a race is only noise. */
++static u64 exec_time_now(struct rq *rq, struct task_struct *curr)
++{
++	u64 now = rq->clock_task + (sched_clock_cpu(cpu_of(rq)) - rq->clock);
++
++	return curr->se.sum_exec_runtime + (now - curr->se.exec_start);
++}
++
++static void note_wake_tail(struct rq *rq, struct task_struct *curr)
++{
++	s64 tail = exec_time_now(rq, curr) - curr->wake_exec;
++
++	/*
++	 * Below zero if the wakeup came from a softirq, whose time is taken
++	 * off later. One long tail counts for a few rounds, not for ever.
++	 */
++	tail = clamp_t(s64, tail, 0, 4 * WAKE_TAIL_MAX);
++	curr->wake_tail = (3 * curr->wake_tail + tail) / 4;
++	curr->wake_exec = 0;
++}
++
+ static bool dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ {
+ 	if (task_is_throttled(p)) {
+@@ -8429,6 +8476,9 @@
+ 	if (!p->se.sched_delayed)
+ 		util_est_dequeue(&rq->cfs, p);
+ 
++	if ((flags & DEQUEUE_SLEEP) && p->wake_exec)
++		note_wake_tail(rq, p);
++
+ 	if (!__dequeue_task(rq, p, flags))
+ 		return false;
+ 
+@@ -8524,6 +8574,18 @@
+ 	return cpu_rq(cpu)->cpu_capacity;
+ }
+ 
++/* Will @curr, which wakes a task right now, leave this CPU to it? */
++static bool leaves_its_cpu(struct rq *rq, struct task_struct *curr)
++{
++	if (curr->sched_class != &fair_sched_class)
++		return false;
++	if (!curr->wake_exec)
++		curr->wake_exec = exec_time_now(rq, curr);
++
++	return curr->wake_tail < WAKE_TAIL_MAX &&
++	       rq->nr_running - cfs_h_nr_delayed(rq) == 1;
++}
++
+ static void record_wakee(struct task_struct *p)
+ {
+ 	/*
+@@ -9948,6 +10010,10 @@
+ 		    cpumask_test_cpu(cpu, p->cpus_ptr))
+ 			return cpu;
+ 
++		if (sync && leaves_its_cpu(this_rq(), current) &&
++		    wakes_on(cpu, p) && cpumask_test_cpu(cpu, p->cpus_ptr))
++			return cpu;
++
+ 		if (!is_rd_overutilized(this_rq()->rd)) {
+ 			new_cpu = find_energy_efficient_cpu(p, prev_cpu);
+ 			if (new_cpu >= 0)
+@@ -9988,8 +10054,13 @@
+ 		return sched_balance_find_dst_cpu(sd, p, cpu, prev_cpu, sd_flag);
+ 
+ 	/* Fast path */
+-	if (wake_flags & WF_TTWU)
++	if (wake_flags & WF_TTWU) {
++		if (!wakes_on(new_cpu, p))
++			new_cpu = prev_cpu % wake_cpus;
++		if (!cpumask_test_cpu(new_cpu, p->cpus_ptr))
++			new_cpu = cpumask_first(p->cpus_ptr);
+ 		return select_idle_sibling(p, prev_cpu, new_cpu);
++	}
+ 
+ 	return new_cpu;
+ }
+@@ -15411,6 +15482,7 @@
+  */
+ static void task_fork_fair(struct task_struct *p)
+ {
++	p->wake_exec = 0;
+ 	set_task_max_allowed_capacity(p);
+ }
+ 

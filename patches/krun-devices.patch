@@ -1,0 +1,3344 @@
+--- krun-devices/src/virtio/balloon/macos.rs
++++ krun-devices/src/virtio/balloon/macos.rs
+@@ -5,12 +5,12 @@
+ use crossbeam_channel::{Receiver, Sender, unbounded};
+ use utils::epoll::{EpollEvent, EventSet};
+ use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
+-use utils::worker_message::{RECLAIM_BLOCK_SIZE, WorkerMessage};
++use utils::worker_message::WorkerMessage;
+ use vm_memory::{GuestAddress, GuestMemoryMmap};
+ 
+ use super::defs::QUEUE_SIZE;
+ use super::device::{Balloon, FRQ_INDEX, FreeRange, coalesce};
+-use super::{BalloonError, FreePageReportingMode, Result};
++use super::{BalloonError, FreePageReportingMode, RECLAIM_BLOCK_SIZE, Result};
+ use crate::virtio::DeviceState;
+ 
+ /// The most reports that the device takes from the queue while earlier ones are still being
+@@ -190,7 +190,7 @@
+ 
+ /// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
+ /// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
+-/// blocks. Linux reports 2 MiB blocks by default.
++/// blocks.
+ fn reclaimable(addr: GuestAddress, len: usize) -> bool {
+     let len = len as u64;
+     len != 0 && addr.0.is_multiple_of(RECLAIM_BLOCK_SIZE) && len.is_multiple_of(RECLAIM_BLOCK_SIZE)
+@@ -326,9 +326,11 @@
+         assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
+         assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
+         assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
+-        assert!(!reclaimable(GuestAddress(0x8000_0000), 1 << 20));
+-        assert!(!reclaimable(GuestAddress(0x8000_0000), 3 << 20));
+-        assert!(!reclaimable(GuestAddress(0x8010_0000), 2 << 20));
++        let block = RECLAIM_BLOCK_SIZE as usize;
++        assert!(reclaimable(GuestAddress(0x8000_0000), block));
++        assert!(!reclaimable(GuestAddress(0x8000_0000), block / 2));
++        assert!(!reclaimable(GuestAddress(0x8000_0000), block * 3 / 2));
++        assert!(!reclaimable(GuestAddress(0x8000_0000 + RECLAIM_BLOCK_SIZE / 2), block));
+     }
+ 
+     #[test]
+@@ -446,7 +448,7 @@
+     fn test_small_reports_released_right_away() {
+         let mem = guest_memory();
+         let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
+-        dev.report(&[(0x40_0000, 1 << 20), (0x80_1000, 2 << 20)]);
++        dev.report(&[(0x40_0000, RECLAIM_BLOCK_SIZE as u32 / 2), (0x80_1000, 2 << 20)]);
+         assert!(dev.balloon.process_frq());
+         assert_eq!(dev.used(), 1);
+         assert!(dev.worker.try_recv().is_err());
+--- krun-devices/src/virtio/balloon/mod.rs
++++ krun-devices/src/virtio/balloon/mod.rs
+@@ -19,6 +19,13 @@
+ pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
+ pub use self::device::Balloon;
+ 
++/// Guest RAM is mapped in blocks of this size, and only whole blocks go back to the host. libkrun has
++/// 2 MiB. Smaller blocks cost time at the start (4 ms with 2 MiB, 15 with 512 KiB, 38 with 256 KiB
++/// for 8 GiB), larger ones keep more free memory that lies between pages in use. The guest has to
++/// report pieces of this size: page_reporting.page_reporting_order=7.
++#[cfg(target_os = "macos")]
++pub const RECLAIM_BLOCK_SIZE: u64 = 512 << 10;
++
+ mod defs {
+     use super::super::QueueConfig;
+ 
+@@ -47,7 +54,7 @@
+     Default = 0,
+     /// On macOS, have the VMM replace the reported pages with fresh memory, which releases them
+     /// even if the guest has written to them, at the cost of a few system calls per report. For
+-    /// this, the VMM maps guest RAM in blocks of 2 MiB, and replaces whole blocks only.
++    /// this, the VMM maps guest RAM in blocks, and replaces whole blocks only.
+     /// Other platforms don't implement this, and use [`FreePageReportingMode::Default`].
+     Replace = 1,
+ }
+--- krun-devices/src/virtio/fs/fuse.rs
++++ krun-devices/src/virtio/fs/fuse.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2019 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::mem;
+ 
+@@ -60,6 +61,9 @@
+ /// Allow caching this directory.
+ const FOPEN_CACHE_DIR: u32 = 8;
+ 
++/// Don't send FLUSH when this file is closed.
++const FOPEN_NOFLUSH: u32 = 32;
++
+ bitflags! {
+     /// Options controlling the behavior of files opened by the server in response
+     /// to an open or create request.
+@@ -68,6 +72,7 @@
+         const KEEP_CACHE = FOPEN_KEEP_CACHE;
+         const NONSEEKABLE = FOPEN_NONSEEKABLE;
+         const CACHE_DIR = FOPEN_CACHE_DIR;
++        const NOFLUSH = FOPEN_NOFLUSH;
+     }
+ }
+ 
+@@ -531,6 +536,12 @@
+ /// Object is a submount root
+ pub const ATTR_SUBMOUNT: u32 = 1;
+ 
++/// Ours, for the kernel of `guest/`: nobody but the guest changed the file since it knew it.
++pub const ATTR_OWN: u32 = 1 << 30;
++
++/// Ours too: the bits of an open reply's flags from here on tell the size and time of the file.
++pub const OPEN_HASH_SHIFT: u32 = 8;
++
+ /// Kill suid and sgid if executable
+ pub const OPEN_KILL_SUIDGID: u32 = 1;
+ 
+@@ -561,6 +572,9 @@
+ 
+ impl From<bindings::stat64> for Attr {
+     fn from(st: bindings::stat64) -> Attr {
++        #[cfg(target_os = "macos")]
++        return Attr::with_flags(st, st.st_flags & ATTR_OWN);
++        #[cfg(not(target_os = "macos"))]
+         Attr::with_flags(st, 0)
+     }
+ }
+--- krun-devices/src/virtio/fs/macos/mod.rs
++++ krun-devices/src/virtio/fs/macos/mod.rs
+@@ -1,2 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ pub mod fs_utils;
+ pub mod passthrough;
++pub mod watch;
+--- krun-devices/src/virtio/fs/macos/passthrough.rs
++++ krun-devices/src/virtio/fs/macos/passthrough.rs
+@@ -1,12 +1,14 @@
+ // Copyright 2019 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::collections::BTreeMap;
+-use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
+ use std::collections::btree_map;
+ use std::ffi::{CStr, CString};
+ use std::fs::File;
++use std::hash::{DefaultHasher, Hash, Hasher};
+ use std::io;
+ use std::mem::{MaybeUninit, offset_of, size_of};
+ use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+@@ -15,7 +17,7 @@
+ use std::ptr::{from_mut, null_mut, read_unaligned};
+ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+ use std::sync::{Arc, Mutex, RwLock, Weak};
+-use std::time::Duration;
++use std::time::{Duration, Instant};
+ 
+ use crossbeam_channel::{Sender, unbounded};
+ use nix::errno::Errno;
+@@ -24,7 +26,8 @@
+ use crate::virtio::fs::filesystem::SecContext;
+ 
+ use super::super::super::linux_errno::{
+-    LINUX_EACCES, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ETXTBSY, linux_error,
++    LINUX_EACCES, LINUX_ENOENT, LINUX_EPERM, LINUX_ERANGE, LINUX_EROFS, LINUX_ESTALE,
++    LINUX_ETXTBSY, linux_error,
+ };
+ use super::super::bindings;
+ use super::super::filesystem::{
+@@ -34,6 +37,7 @@
+ use super::super::fuse;
+ use super::super::inode_alloc::InodeAllocator;
+ use super::super::multikey::MultikeyBTreeMap;
++use super::watch;
+ pub use super::super::{CachePolicy, PermissionSemantics};
+ 
+ const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
+@@ -47,22 +51,198 @@
+ type Handle = u64;
+ 
+ #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
+-struct InodeAltKey {
+-    ino: u64,
+-    dev: i32,
++pub(super) struct InodeAltKey {
++    pub(super) ino: u64,
++    pub(super) dev: i32,
+ }
+ 
+-struct InodeData {
++/// Instead of a device, in the key of an inode that its place identifies, and once it lost that.
++const BY_NAME: i32 = -1;
++const GONE: i32 = -2;
++
++/// Where to find an inode.
++enum Place {
++    /// By its number, wherever the file goes: `/.vol/<device>/<number>`.
++    Number,
++    /// In a folder, on a disk that does not find files by number: exFAT, FAT, SMB, NFS. There, a
++    /// file may even get another number when it is written to, so its place is what identifies it.
++    /// A shared folder itself has only a path.
++    // ponytail: two spellings of a name that differ in case are two inodes here, each with its own
++    // cache for up to `attr_timeout`. Ask pathconf(_PC_CASE_SENSITIVE) if that ever matters.
++    Name(Option<Arc<InodeData>>, CString),
++    /// The guest removed its name. The next file of that name is another one.
++    Gone,
++}
++
++/// Whether the disk that has this file finds files by number.
++fn has_numbers(path: &CStr) -> bool {
++    let mut fs = MaybeUninit::<libc::statfs>::zeroed();
++    // Safe because this only writes to `fs`, which is valid with any content.
++    unsafe {
++        libc::statfs(path.as_ptr(), fs.as_mut_ptr()) == 0
++            && fs.assume_init().f_flags & libc::MNT_DOVOLFS as u32 != 0
++    }
++}
++
++pub(super) type Inodes = RwLock<MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>>;
++
++pub(super) struct InodeData {
+     inode: Inode,
+-    ino: u64,
+-    dev: i32,
++    pub(super) ino: u64,
++    pub(super) dev: i32,
++    place: Mutex<Place>,
++    // The guest is told about changes to this file, or to what is in this directory.
++    pub(super) watched: AtomicBool,
+     refcount: AtomicU64,
+     unlinked_fd: AtomicI64,
+     // Each guest process that maps a file keeps its own handle open, so the read-only handles of
+     // an inode share one host file instead of holding one descriptor each.
+     read_only_file: Mutex<Weak<RwLock<File>>>,
++    open_handles: AtomicU64,
++    cached: Mutex<Cached>,
++    // When the guest last got this directory's entries along with their attributes.
++    listed: Mutex<Option<Instant>>,
++    // The guest's last change to this file, or to what is in this directory, and the last one that
++    // put a name into this directory. In `CHANGES`.
++    changed: AtomicU64,
++    grew: AtomicU64,
++    last_handle: Mutex<Weak<HandleData>>,
+ }
+ 
++impl InodeData {
++    fn new(inode: Inode, ino: u64, dev: i32, place: Place, refcount: u64) -> Arc<Self> {
++        Arc::new(Self {
++            inode,
++            ino,
++            dev,
++            place: Mutex::new(place),
++            watched: AtomicBool::new(watch::is_root(dev, ino)),
++            refcount: AtomicU64::new(refcount),
++            unlinked_fd: AtomicI64::new(-1),
++            read_only_file: Mutex::new(Weak::new()),
++            open_handles: AtomicU64::new(0),
++            cached: Mutex::default(),
++            listed: Mutex::default(),
++            changed: AtomicU64::new(0),
++            grew: AtomicU64::new(0),
++            last_handle: Mutex::new(Weak::new()),
++        })
++    }
++
++    fn by_name(&self) -> bool {
++        !matches!(*self.place.lock().unwrap(), Place::Number)
++    }
++
++    fn path(&self) -> io::Result<Vec<u8>> {
++        match &*self.place.lock().unwrap() {
++            Place::Number => Ok(format!("/.vol/{}/{}", self.dev, self.ino).into_bytes()),
++            Place::Name(None, path) => Ok(path.to_bytes().into()),
++            Place::Name(Some(folder), name) => folder.path_to(name.to_bytes()),
++            Place::Gone => Err(io::Error::from_raw_os_error(LINUX_ESTALE)),
++        }
++    }
++
++    fn path_to(&self, name: &[u8]) -> io::Result<Vec<u8>> {
++        let mut path = self.path()?;
++        path.push(b'/');
++        path.extend_from_slice(name);
++        Ok(path)
++    }
++
++    /// The key of the file with this name in this folder, if that is what identifies it.
++    fn key_of(&self, name: &[u8]) -> InodeAltKey {
++        let mut hash = DefaultHasher::new();
++        (self.inode, name).hash(&mut hash);
++        InodeAltKey {
++            ino: hash.finish(),
++            dev: BY_NAME,
++        }
++    }
++
++    fn touch(&self) {
++        let change = CHANGES.fetch_add(1, Ordering::AcqRel) + 1;
++        self.changed.store(change, Ordering::Release);
++    }
++
++    fn name_added(&self) {
++        self.touch();
++        self.grew
++            .store(self.changed.load(Ordering::Acquire), Ordering::Release);
++    }
++
++    /// Whether what the guest cached is right for a file that it opens in this state. If it is not,
++    /// the guest drops that, so it will be from now on.
++    fn opened(&self, now: Version) -> bool {
++        let mut cached = self.cached.lock().unwrap();
++        let unchanged = cached.version == now;
++        if !unchanged {
++            *cached = Cached {
++                version: now,
++                own: false,
++            };
++        }
++        unchanged
++    }
++
++    /// The attribute flag for a file that nobody but the guest changed since the guest knew it.
++    fn own(&self, st: &bindings::stat64) -> u32 {
++        let cached = self.cached.lock().unwrap();
++        if cached.own && cached.version == version(st) {
++            fuse::ATTR_OWN
++        } else {
++            0
++        }
++    }
++
++    /// Takes the file as it is `after` a change by the guest for what the guest has cached, if that
++    /// was right `before`.
++    fn changed_by_guest(&self, before: &bindings::stat64, after: &bindings::stat64) {
++        let mut cached = self.cached.lock().unwrap();
++        if cached.version == version(before) {
++            *cached = Cached {
++                version: version(after),
++                own: true,
++            };
++        }
++    }
++}
++
++/// Counts the guest's changes, to tell whether attributes are from before or after one of them.
++static CHANGES: AtomicU64 = AtomicU64::new(0);
++/// The last change to any inode that is not tracked any more.
++static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
++
++/// The modification and change time of a file, and its size: any change to it shows in these.
++type Version = [i64; 5];
++
++fn version(st: &bindings::stat64) -> Version {
++    [
++        st.st_mtime,
++        st.st_mtime_nsec,
++        st.st_ctime,
++        st.st_ctime_nsec,
++        st.st_size,
++    ]
++}
++
++fn host_stat(file: &File) -> Option<bindings::stat64> {
++    let mut st = MaybeUninit::<bindings::stat64>::zeroed();
++    // Safe because the kernel fills in the whole struct if it succeeds.
++    (unsafe { libc::fstat(file.as_raw_fd(), st.as_mut_ptr()) } == 0)
++        .then(|| unsafe { st.assume_init() })
++}
++
++/// Which version of a file the guest's cached pages belong to.
++#[derive(Default)]
++struct Cached {
++    version: Version,
++    // That version is the result of a change by the guest itself.
++    own: bool,
++}
++
++/// How many handles of files, not directories, the guests hold.
++static OPEN_FILES: AtomicU64 = AtomicU64::new(0);
++
+ enum InodeHandle {
+     Fd(RawFd),
+     Path(CString),
+@@ -73,8 +253,129 @@
+     name: Box<[u8]>,
+     type_: u8,
+     may_have_override: bool,
++    stat: Option<bindings::stat64>,
+ }
+ 
++fn dir_type(object_type: u32) -> u8 {
++    match object_type {
++        1 => libc::DT_REG,  // VREG
++        2 => libc::DT_DIR,  // VDIR
++        3 => libc::DT_BLK,  // VBLK
++        4 => libc::DT_CHR,  // VCHR
++        5 => libc::DT_LNK,  // VLNK
++        6 => libc::DT_SOCK, // VSOCK
++        7 => libc::DT_FIFO, // VFIFO
++        _ => libc::DT_UNKNOWN,
++    }
++}
++
++/// What `lstat` reports for a regular file, together with the name it has on disk. The kernel can
++/// return this for a whole directory at once.
++#[repr(C, packed(4))]
++struct NamedStat {
++    length: u32,
++    returned: libc::attribute_set_t,
++    name: libc::attrreference_t,
++    dev: i32,
++    object_type: u32,
++    crtime: libc::timespec,
++    mtime: libc::timespec,
++    ctime: libc::timespec,
++    atime: libc::timespec,
++    mode: u32,
++    ino: u64,
++    nlink: u32,
++    alloc_size: libc::off_t,
++    size: libc::off_t,
++}
++
++impl NamedStat {
++    const COMMON: libc::attrgroup_t = libc::ATTR_CMN_NAME
++        | libc::ATTR_CMN_DEVID
++        | libc::ATTR_CMN_OBJTYPE
++        | libc::ATTR_CMN_CRTIME
++        | libc::ATTR_CMN_MODTIME
++        | libc::ATTR_CMN_CHGTIME
++        | libc::ATTR_CMN_ACCTIME
++        | libc::ATTR_CMN_ACCESSMASK
++        | libc::ATTR_CMN_FILEID;
++    const FILE: libc::attrgroup_t =
++        libc::ATTR_FILE_LINKCOUNT | libc::ATTR_FILE_ALLOCSIZE | libc::ATTR_FILE_DATALENGTH;
++
++    fn attrs() -> libc::attrlist {
++        libc::attrlist {
++            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
++            reserved: 0,
++            commonattr: libc::ATTR_CMN_RETURNED_ATTRS | Self::COMMON,
++            volattr: 0,
++            dirattr: 0,
++            fileattr: Self::FILE,
++            forkattr: 0,
++        }
++    }
++
++    /// The first record in `bytes`, its name, and the bytes after it.
++    fn read(bytes: &[u8]) -> Option<(Self, &[u8], &[u8])> {
++        bytes.get(..size_of::<Self>())?;
++        // The record contains only integers and may not be aligned as a Rust struct.
++        let record = unsafe { read_unaligned(bytes.as_ptr().cast::<Self>()) };
++        let (bytes, rest) = bytes.split_at_checked(record.length as usize)?;
++        let start =
++            offset_of!(Self, name).checked_add_signed(record.name.attr_dataoffset as isize)?;
++        let end = start.checked_add(record.name.attr_length as usize)?;
++        let name = CStr::from_bytes_until_nul(bytes.get(start..end)?).ok()?;
++        Some((record, name.to_bytes(), rest))
++    }
++
++    /// None for anything but a regular file: `lstat` reports more about those than this call.
++    fn stat(&self) -> Option<bindings::stat64> {
++        if self.object_type != 1
++            || self.returned.commonattr & Self::COMMON != Self::COMMON
++            || self.returned.fileattr & Self::FILE != Self::FILE
++        {
++            return None;
++        }
++        let mut st: bindings::stat64 = unsafe { std::mem::zeroed() };
++        st.st_dev = self.dev;
++        st.st_mode = libc::S_IFREG | (self.mode as u16 & 0o7777);
++        st.st_nlink = self.nlink as u16;
++        st.st_ino = self.ino;
++        (st.st_atime, st.st_atime_nsec) = (self.atime.tv_sec, self.atime.tv_nsec);
++        (st.st_mtime, st.st_mtime_nsec) = (self.mtime.tv_sec, self.mtime.tv_nsec);
++        (st.st_ctime, st.st_ctime_nsec) = (self.ctime.tv_sec, self.ctime.tv_nsec);
++        (st.st_birthtime, st.st_birthtime_nsec) = (self.crtime.tv_sec, self.crtime.tv_nsec);
++        st.st_size = self.size;
++        st.st_blocks = (self.alloc_size + 511) / 512;
++        st.st_blksize = 4096;
++        Some(st)
++    }
++
++    /// Whether `path` ends in the very name the file has on disk, and its attributes if it is a
++    /// regular file. Names on a case-insensitive disk match without being the same.
++    fn lookup(path: &CStr) -> io::Result<(bool, Option<bindings::stat64>)> {
++        #[repr(align(8))]
++        struct Buffer([u8; 1200]); // the record and the longest name, 255 characters of UTF-8
++        let mut buffer = Buffer([0; 1200]);
++        let r = unsafe {
++            libc::getattrlist(
++                path.as_ptr(),
++                from_mut(&mut Self::attrs()).cast(),
++                buffer.0.as_mut_ptr().cast(),
++                buffer.0.len(),
++                libc::FSOPT_NOFOLLOW | libc::FSOPT_PACK_INVAL_ATTRS,
++            )
++        };
++        if r < 0 {
++            return Err(linux_error(io::Error::last_os_error()));
++        }
++        let asked = path.to_bytes().rsplit(|b| *b == b'/').next();
++        Ok(match Self::read(&buffer.0) {
++            Some((record, name, _)) => (asked == Some(name), record.stat()),
++            None => (false, None),
++        })
++    }
++}
++
+ // Darwin packs the fields selected in attrlist at 4-byte alignment.
+ #[repr(C, packed(4))]
+ struct BulkDirEntry {
+@@ -102,16 +403,7 @@
+             offset_of!(Self, name).checked_add_signed(record.name.attr_dataoffset as isize)?;
+         let name_end = name_start.checked_add(record.name.attr_length as usize)?;
+         let name = CStr::from_bytes_until_nul(bytes.get(name_start..name_end)?).ok()?;
+-        let type_ = match record.object_type {
+-            1 => libc::DT_REG,  // VREG
+-            2 => libc::DT_DIR,  // VDIR
+-            3 => libc::DT_BLK,  // VBLK
+-            4 => libc::DT_CHR,  // VCHR
+-            5 => libc::DT_LNK,  // VLNK
+-            6 => libc::DT_SOCK, // VSOCK
+-            7 => libc::DT_FIFO, // VFIFO
+-            _ => libc::DT_UNKNOWN,
+-        };
++        let type_ = dir_type(record.object_type);
+         // EF_NO_XATTRS is useful only when the filesystem actually returned the flags.
+         const EF_NO_XATTRS: u64 = 0x00000002;
+         let no_xattrs = (record.returned.forkattr & libc::ATTR_CMNEXT_EXT_FLAGS) != 0
+@@ -126,6 +418,7 @@
+                 name: name.to_bytes().into(),
+                 type_,
+                 may_have_override,
++                stat: None,
+             },
+             remaining,
+         ))
+@@ -135,17 +428,44 @@
+ struct DirStream {
+     entries: Vec<CachedDirEntry>,
+     ready: bool,
++    // When the attributes were read along with the names.
++    filled: Option<Filled>,
++    // Names that the guest removed since.
++    removed: HashSet<Box<[u8]>>,
+ }
+ 
++#[derive(Clone, Copy)]
++struct Filled {
++    at: Instant,
++    host_changes: u64,
++    guest_changes: u64,
++}
++
++impl Filled {
++    fn now() -> Self {
++        Self {
++            at: Instant::now(),
++            host_changes: watch::changes(),
++            guest_changes: CHANGES.load(Ordering::Acquire),
++        }
++    }
++
++    fn before(&self, change: &AtomicU64) -> bool {
++        change.load(Ordering::Acquire) > self.guest_changes
++    }
++}
++
+ impl DirStream {
+     fn new() -> Self {
+         Self {
+             entries: Vec::new(),
+             ready: false,
++            filled: None,
++            removed: HashSet::new(),
+         }
+     }
+ 
+-    fn get_entry(&self, offset: u64) -> Option<(DirEntry<'_>, bool)> {
++    fn get_entry(&self, offset: u64) -> Option<(DirEntry<'_>, bool, Option<bindings::stat64>)> {
+         self.entries.get(offset as usize).map(|e| {
+             (
+                 DirEntry {
+@@ -155,13 +475,18 @@
+                     name: &e.name,
+                 },
+                 e.may_have_override,
++                e.stat,
+             )
+         })
+     }
+ 
+-    fn fill_from_fd(&mut self, fd: RawFd, read_overrides: bool) -> io::Result<()> {
+-        if read_overrides {
+-            if self.fill_bulk(fd).is_some() {
++    fn fill_from_fd(&mut self, fd: RawFd, read_overrides: bool, stats: bool) -> io::Result<()> {
++        self.filled = None;
++        self.removed.clear();
++        if read_overrides || stats {
++            let start = Filled::now();
++            if self.fill_bulk(fd, read_overrides).is_some() {
++                self.filled = stats.then_some(start);
+                 return Ok(());
+             }
+             self.entries.clear();
+@@ -169,7 +494,7 @@
+         self.fill_readdir(fd, read_overrides)
+     }
+ 
+-    fn fill_bulk(&mut self, fd: RawFd) -> Option<()> {
++    fn fill_bulk(&mut self, fd: RawFd, read_overrides: bool) -> Option<()> {
+         // Darwin does not support mixing getattrlistbulk and readdir on one open stream.
+         let fd = unsafe {
+             libc::openat(
+@@ -182,7 +507,9 @@
+             return None;
+         }
+         let dir = unsafe { OwnedFd::from_raw_fd(fd) };
+-        let mut attrs = libc::attrlist {
++        let mut attrs = NamedStat::attrs();
++        if read_overrides {
++            attrs = libc::attrlist {
+             bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+             reserved: 0,
+             commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+@@ -193,7 +520,8 @@
+             dirattr: 0,
+             fileattr: libc::ATTR_FILE_DATALENGTH,
+             forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
+-        };
++            };
++        }
+         #[repr(align(8))]
+         struct Buffer([u8; 32 * 1024]);
+         let mut buffer = Buffer([0; 32 * 1024]);
+@@ -204,7 +532,11 @@
+                     from_mut(&mut attrs).cast(),
+                     buffer.0.as_mut_ptr().cast(),
+                     buffer.0.len(),
+-                    u64::from(libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED),
++                    u64::from(if read_overrides {
++                        libc::FSOPT_PACK_INVAL_ATTRS | libc::FSOPT_ATTR_CMN_EXTENDED
++                    } else {
++                        libc::FSOPT_PACK_INVAL_ATTRS
++                    }),
+                 )
+             };
+             match count {
+@@ -215,7 +547,19 @@
+ 
+             let mut bytes = buffer.0.as_slice();
+             for _ in 0..count {
+-                let (entry, remaining) = BulkDirEntry::read(bytes)?;
++                let (entry, remaining) = if read_overrides {
++                    BulkDirEntry::read(bytes)?
++                } else {
++                    let (record, name, rest) = NamedStat::read(bytes)?;
++                    let entry = CachedDirEntry {
++                        ino: record.ino,
++                        name: name.into(),
++                        type_: dir_type(record.object_type),
++                        may_have_override: false,
++                        stat: record.stat(),
++                    };
++                    (entry, rest)
++                };
+                 bytes = remaining;
+                 if !matches!(&*entry.name, b"." | b"..") {
+                     self.entries.push(entry);
+@@ -282,6 +626,7 @@
+                 name,
+                 type_,
+                 may_have_override,
++                stat: None,
+             });
+         }
+ 
+@@ -294,8 +639,50 @@
+     inode: Inode,
+     file: Arc<RwLock<File>>,
+     dirstream: Mutex<DirStream>,
++    data: Arc<InodeData>,
++    directory: bool,
+ }
+ 
++impl HandleData {
++    fn new(data: Arc<InodeData>, file: Arc<RwLock<File>>, directory: bool) -> Arc<Self> {
++        data.open_handles.fetch_add(1, Ordering::AcqRel);
++        OPEN_FILES.fetch_add(u64::from(!directory), Ordering::AcqRel);
++        let handle = Arc::new(Self {
++            inode: data.inode,
++            file,
++            dirstream: Mutex::new(DirStream::new()),
++            data,
++            directory,
++        });
++        *handle.data.last_handle.lock().unwrap() = Arc::downgrade(&handle);
++        handle
++    }
++}
++
++impl Drop for HandleData {
++    fn drop(&mut self) {
++        self.data.open_handles.fetch_sub(1, Ordering::AcqRel);
++        OPEN_FILES.fetch_sub(u64::from(!self.directory), Ordering::AcqRel);
++    }
++}
++
++/// The error for an inode whose path is gone, because the host deleted or replaced the file. It makes
++/// the guest look up the name again.
++fn stale(err: io::Error) -> io::Error {
++    match err.raw_os_error() {
++        Some(LINUX_ENOENT) => io::Error::from_raw_os_error(LINUX_ESTALE),
++        _ => err,
++    }
++}
++
++/// What the guest's kernel compares with the ctime it has cached for a file that it opens.
++fn ctime_hash(st: &bindings::stat64) -> u32 {
++    (st.st_ctime_nsec as u32)
++        .wrapping_mul(31)
++        .wrapping_add((st.st_ctime as u32).wrapping_mul(1021))
++        << fuse::OPEN_HASH_SHIFT
++}
++
+ fn ebadf() -> io::Error {
+     linux_error(io::Error::from_raw_os_error(libc::EBADF))
+ }
+@@ -764,6 +1151,15 @@
+             _ => Ownership::Requester,
+         }
+     }
++
++    /// `st` with the owner that the guest should see.
++    fn owned(&self, ctx: &Context, mut st: bindings::stat64) -> bindings::stat64 {
++        (st.st_uid, st.st_gid) = match self.ownership() {
++            Ownership::Fixed(uid, gid) => (uid, gid),
++            _ => (ctx.uid, ctx.gid),
++        };
++        st
++    }
+ }
+ 
+ impl Default for Config {
+@@ -790,7 +1186,7 @@
+ /// directory ends up as the root of the file system process. One way to accomplish this is via a
+ /// combination of mount namespaces and the pivot_root system call.
+ pub struct PassthroughFs {
+-    inodes: RwLock<MultikeyBTreeMap<Inode, InodeAltKey, Arc<InodeData>>>,
++    inodes: Arc<Inodes>,
+     inode_alloc: Arc<InodeAllocator>,
+ 
+     handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
+@@ -833,8 +1229,10 @@
+ 
+         unsafe { libc::close(fd) };
+ 
++        let inodes = Arc::new(Inodes::new(MultikeyBTreeMap::new()));
++        watch::add_share(Arc::downgrade(&inodes));
+         Ok(PassthroughFs {
+-            inodes: RwLock::new(MultikeyBTreeMap::new()),
++            inodes,
+             inode_alloc,
+ 
+             handles: RwLock::new(BTreeMap::new()),
+@@ -858,10 +1256,6 @@
+             .cloned()
+             .ok_or_else(ebadf)?;
+ 
+-        let cstr =
+-            CString::new(format!("/.vol/{}/{}", data.dev, data.ino)).map_err(|_| einval())?;
+-        debug!("inode_to_handle: path={}", cstr.to_string_lossy());
+-
+         if supports_fd {
+             let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
+             if unlinked_fd >= 0 {
+@@ -869,6 +1263,8 @@
+             }
+         }
+ 
++        let cstr = CString::new(data.path()?).map_err(|_| einval())?;
++        debug!("inode_to_handle: path={}", cstr.to_string_lossy());
+         Ok(InodeHandle::Path(cstr))
+     }
+ 
+@@ -886,13 +1282,7 @@
+             .cloned()
+             .ok_or_else(ebadf)?;
+ 
+-        let cstr = CString::new(format!(
+-            "/.vol/{}/{}/{}",
+-            data.dev,
+-            data.ino,
+-            name.to_string_lossy()
+-        ))
+-        .map_err(|_| einval())?;
++        let cstr = CString::new(data.path_to(name.to_bytes())?).map_err(|_| einval())?;
+         debug!("name_to_path: path={}", cstr.to_string_lossy());
+         Ok(cstr)
+     }
+@@ -929,7 +1319,7 @@
+             InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
+         };
+         if fd < 0 {
+-            return Err(linux_error(io::Error::last_os_error()));
++            return Err(stale(linux_error(io::Error::last_os_error())));
+         }
+ 
+         // Safe because we just opened this fd.
+@@ -942,23 +1332,17 @@
+         handle: Handle,
+         size: u32,
+         mut offset: u64,
++        stats: bool,
+         mut add_entry: F,
+     ) -> io::Result<()>
+     where
+-        F: FnMut(DirEntry, bool) -> io::Result<usize>,
++        F: FnMut(DirEntry, bool, Option<(bindings::stat64, Duration)>) -> io::Result<usize>,
+     {
+         if size == 0 {
+             return Ok(());
+         }
+ 
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
+ 
+         let mut ds = data.dirstream.lock().unwrap();
+ 
+@@ -974,8 +1358,9 @@
+ 
+         if !ds.ready {
+             let read_overrides = matches!(self.cfg.ownership(), Ownership::Xattr);
+-            if let Err(e) = ds.fill_from_fd(data.file.write().unwrap().as_raw_fd(), read_overrides)
+-            {
++            let stats = stats && matches!(self.cfg.ownership(), Ownership::Fixed(..));
++            let fd = data.file.write().unwrap().as_raw_fd();
++            if let Err(e) = ds.fill_from_fd(fd, read_overrides, stats && !data.data.by_name()) {
+                 if ds.entries.is_empty() {
+                     return Err(e);
+                 }
+@@ -987,11 +1372,32 @@
+             ds.ready = true;
+         }
+ 
+-        while let Some((entry, may_have_override)) = ds.get_entry(offset) {
++        // Removals are only noted in the handle that was opened last.
++        let last = |last: Arc<HandleData>| Arc::ptr_eq(&last, &data);
++        let last = data.data.last_handle.lock().unwrap().upgrade().is_some_and(last);
++        let filled = ds.filled.map(|filled| (filled, filled.at.elapsed()));
++        let filled = filled.filter(|(filled, age)| {
++            last && !data.data.by_name()
++                && *age < self.cfg.attr_timeout
++                && filled.host_changes == watch::changes()
++                && !filled.before(&data.data.grew)
++                && !filled.before(&FORGOTTEN)
++        });
++        while let Some((entry, may_have_override, stat)) = ds.get_entry(offset) {
+             offset += 1;
+ 
+             let name = entry.name;
+-            match add_entry(entry, may_have_override) {
++            let stat = stat.zip(filled).filter(|(st, (filled, _))| {
++                let key = InodeAltKey {
++                    ino: st.st_ino,
++                    dev: st.st_dev,
++                };
++                let inodes = self.inodes.read().unwrap();
++                let changed = inodes.get_alt(&key).is_some_and(|d| filled.before(&d.changed));
++                !changed && !ds.removed.contains(name)
++            });
++            let stat = stat.map(|(st, (_, age))| (st, age));
++            match add_entry(entry, may_have_override, stat) {
+                 Ok(size) => {
+                     if size == 0 {
+                         break;
+@@ -1048,15 +1454,44 @@
+         }
+ 
+         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+-        let data = HandleData {
+-            inode,
+-            file,
+-            dirstream: Mutex::new(DirStream::new()),
+-        };
++        let data = self
++            .inodes
++            .read()
++            .unwrap()
++            .get(&inode)
++            .cloned()
++            .ok_or_else(ebadf)?;
++        if flags & libc::O_TRUNC != 0 {
++            data.touch();
++        }
++        let watched = data.watched.load(Ordering::Relaxed);
++        // Listing a directory again is much cheaper than asking for each file in it.
++        let recent = |at: &Instant| at.elapsed() < self.cfg.attr_timeout;
++        let st = host_stat(&file.read().unwrap());
++        // The file is open here for someone else, but the host has deleted the one of that name.
++        if !directory
++            && st.is_some_and(|st| st.st_nlink == 0)
++            && data.unlinked_fd.load(Ordering::Acquire) < 0
++        {
++            return Err(io::Error::from_raw_os_error(LINUX_ESTALE));
++        }
++        let unchanged = st.is_some_and(|st| data.opened(version(&st)))
++            && (!directory || watched && data.listed.lock().unwrap().as_ref().is_some_and(recent));
++        self.handles
++            .write()
++            .unwrap()
++            .insert(handle, HandleData::new(data, file, directory));
+ 
+-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+-
+         let opts = match self.cfg.cache_policy {
++            CachePolicy::KeepUnchanged => {
++                let mut opts = OpenOptions::empty();
++                opts.set(OpenOptions::KEEP_CACHE, unchanged);
++                opts.set(OpenOptions::CACHE_DIR, directory && watched);
++                opts.set(OpenOptions::NOFLUSH, !self.writeback.load(Ordering::Relaxed));
++                let hash = st.filter(|_| !directory).map_or(0, |st| ctime_hash(&st));
++                // Safe because these bits mean something to the guest, too.
++                opts | unsafe { OpenOptions::from_bits_unchecked(hash) }
++            }
+             CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
+             CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
+             CachePolicy::Always => OpenOptions::KEEP_CACHE,
+@@ -1096,134 +1531,276 @@
+     }
+ 
+     fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
+-        let mut handles = self.handles.write().unwrap();
++        let released = match self.handles.write().unwrap().entry(handle) {
++            btree_map::Entry::Occupied(e) if e.get().inode == inode => Some(e.remove()),
++            _ => None,
++        };
++        // Dropping the last `Arc` closes the file, which takes long enough to do without the lock.
++        released.map(drop).ok_or_else(ebadf)
++    }
+ 
+-        if let btree_map::Entry::Occupied(e) = handles.entry(handle)
+-            && e.get().inode == inode
+-        {
+-            // We don't need to close the file here because that will happen automatically when
+-            // the last `Arc` is dropped.
+-            e.remove();
+-            return Ok(());
++    fn name_added(&self, directory: Inode) {
++        if let Some(data) = self.inodes.read().unwrap().get(&directory) {
++            data.name_added();
+         }
++    }
+ 
+-        Err(ebadf())
++    fn touched(&self, inode: Inode) {
++        if let Some(data) = self.inodes.read().unwrap().get(&inode) {
++            data.touch();
++        }
+     }
+ 
++    /// The open file behind a handle. The guest reads a file that it has cached under handle 0,
++    /// without opening it here.
++    fn handle_data(&self, inode: Inode, handle: Handle) -> io::Result<Arc<HandleData>> {
++        if handle == 0 {
++            let data = self.inodes.read().unwrap().get(&inode).cloned();
++            let file = self.open_file(inode, libc::O_RDONLY, false)?;
++            return Ok(HandleData::new(data.ok_or_else(ebadf)?, file, false));
++        }
++        let handles = self.handles.read().unwrap();
++        let data = handles.get(&handle).filter(|hd| hd.inode == inode);
++        data.cloned().ok_or_else(ebadf)
++    }
++
++    /// The reply for a file with these attributes; takes a reference on its inode. `exact` says that
++    /// the guest asked for the very name the file has on disk, which is the name that changes to it
++    /// are reported under.
++    fn entry(
++        &self,
++        parent: &Arc<InodeData>,
++        name: &[u8],
++        mut st: bindings::stat64,
++        exact: bool,
++    ) -> Entry {
++        let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
++        let submount = is_dir
++            && self.announce_submounts.load(Ordering::Relaxed)
++            && st.st_dev != parent.dev;
++        let by_name = if st.st_dev == parent.dev {
++            parent.by_name()
++        } else {
++            let path = parent.path_to(name).ok().map(CString::new);
++            !path.is_some_and(|path| path.is_ok_and(|path| has_numbers(&path)))
++        };
++        let key = if by_name {
++            parent.key_of(name)
++        } else {
++            InodeAltKey {
++                ino: st.st_ino,
++                dev: st.st_dev,
++            }
++        };
++        st.st_ino = key.ino;
++        // A file with a second name can change without anyone hearing of it here.
++        let watched = parent.watched.load(Ordering::Relaxed)
++            && st.st_dev == parent.dev
++            && (is_dir || exact && st.st_nlink == 1);
++        // Matches with the release store in `forget`.
++        let reference = |data: &Arc<InodeData>| {
++            data.refcount.fetch_add(1, Ordering::Acquire);
++            let watched = watched || is_dir && watch::is_root(st.st_dev, st.st_ino);
++            data.watched.store(watched, Ordering::Relaxed);
++            (data.inode, data.own(&st))
++        };
++        let known = self.inodes.read().unwrap().get_alt(&key).map(reference);
++        let (inode, own) = known.unwrap_or_else(|| {
++            let mut inodes = self.inodes.write().unwrap();
++            // Another lookup may have added the same file through a second hard link meanwhile.
++            if let Some(data) = inodes.get_alt(&key) {
++                return reference(data);
++            }
++            let inode = self.inode_alloc.next();
++            let place = match CString::new(name) {
++                _ if !by_name => Place::Number,
++                Ok(name) => Place::Name(Some(parent.clone()), name),
++                Err(_) => Place::Gone,
++            };
++            let data = InodeData::new(inode, key.ino, st.st_dev, place, 1);
++            data.watched.fetch_or(watched, Ordering::Relaxed);
++            inodes.insert(inode, key, data);
++            (inode, 0)
++        });
++        let long = (watched && exact).then_some(watch::LONG);
++        // A Mac process that keeps a file open can write to it for hours before that is reported.
++        let is_file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
++
++        Entry {
++            inode,
++            generation: 0,
++            attr: st,
++            attr_flags: own | if submount { fuse::ATTR_SUBMOUNT } else { 0 },
++            attr_timeout: long.filter(|_| !is_file).unwrap_or(self.cfg.attr_timeout),
++            entry_timeout: long.unwrap_or(self.cfg.entry_timeout),
++        }
++    }
++
++    /// How long the guest may keep the attributes of an inode it did not look up by name.
++    fn attr_timeout(&self, inode: Inode, st: &bindings::stat64) -> Duration {
++        let watched = |d: &Arc<InodeData>| d.watched.load(Ordering::Relaxed);
++        let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
++        if is_dir && self.inodes.read().unwrap().get(&inode).is_some_and(watched) {
++            return watch::LONG;
++        }
++        self.cfg.attr_timeout
++    }
++
++    /// `lookup`, for a name that has to exist.
++    fn find(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
++        let parent_data = self.inodes.read().unwrap().get(&parent).cloned();
++        let parent_data = parent_data.ok_or_else(ebadf)?;
++        let c_path = self.name_to_path(parent, name)?;
++        let (mut exact, mut stat) = (false, None);
++        if parent_data.watched.load(Ordering::Relaxed) {
++            (exact, stat) = NamedStat::lookup(&c_path)?;
++        }
++        let st = match stat {
++            Some(st) => self.cfg.owned(&ctx, st),
++            None => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
++        };
++        Ok(self.entry(&parent_data, name.to_bytes(), st, exact))
++    }
++
+     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
+         let ihandle = self.inode_to_handle(inode, true)?;
+-        let st = match ihandle {
+-            InodeHandle::Path(c_path) => lstat(ctx, self.cfg.ownership(), &c_path, false)?,
++        let mut st = match ihandle {
++            InodeHandle::Path(c_path) => {
++                lstat(ctx, self.cfg.ownership(), &c_path, false).map_err(stale)?
++            }
+             InodeHandle::Fd(fd) => fstat(ctx, self.cfg.ownership(), fd, false)?,
+         };
++        let data = self.inodes.read().unwrap().get(&inode).cloned();
++        if let Some(data) = data.as_ref().filter(|data| data.by_name()) {
++            st.st_ino = data.ino;
++        }
++        st.st_flags = data.map_or(0, |data| data.own(&st));
+ 
+-        Ok((st, self.cfg.attr_timeout))
++        Ok((st, self.attr_timeout(inode, &st)))
+     }
+ 
+-    fn grab_unlinked_fd(&self, parent_fd: RawFd, name: &CStr) -> io::Result<RawFd> {
+-        let fd = unsafe {
+-            libc::openat(
+-                parent_fd,
+-                name.as_ptr(),
+-                libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+-            )
++    /// The file with this name, and a descriptor for it, if the guest has that file open: its path
++    /// stops resolving with its last name, and only an open file can still be used after that.
++    fn grab_open_fd(
++        &self,
++        folder: &InodeData,
++        name: &CStr,
++        path: &CStr,
++    ) -> Option<(Arc<InodeData>, RawFd)> {
++        let key = if folder.by_name() {
++            folder.key_of(name.to_bytes())
++        } else {
++            let mut st = MaybeUninit::<bindings::stat64>::zeroed();
++            if unsafe { libc::lstat(path.as_ptr(), st.as_mut_ptr()) } < 0 {
++                return None;
++            }
++            let st = unsafe { st.assume_init() };
++            InodeAltKey {
++                ino: st.st_ino,
++                dev: st.st_dev,
++            }
+         };
+-        if fd < 0 {
+-            return Err(io::Error::last_os_error());
++        let data = self.inodes.read().unwrap().get_alt(&key).cloned()?;
++        if data.open_handles.load(Ordering::Acquire) == 0 {
++            return None;
+         }
+-        Ok(fd)
++        let flags = libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
++        let fd = unsafe { libc::open(path.as_ptr(), flags) };
++        (fd >= 0).then_some((data, fd))
+     }
+ 
+-    fn store_unlinked_fd(&self, ctx: &Context, unlinked_fd: RawFd) -> io::Result<bool> {
+-        let st = fstat(ctx, self.cfg.ownership(), unlinked_fd, true)?;
+-        let altkey = InodeAltKey {
+-            ino: st.st_ino,
+-            dev: st.st_dev,
+-        };
++    /// Takes over what `grab_open_fd` returned, once the name is gone.
++    fn store_unlinked_fd(&self, data: &InodeData, unlinked_fd: RawFd) {
+         // Hold the read lock across the swap: dropping it earlier would let a
+         // concurrent `forget` remove this inode (closing its then-`-1`
+         // `unlinked_fd`) between our lookup and swap, leaking the fd we store.
+         let inodes = self.inodes.read().unwrap();
+-        if let Some(data) = inodes.get_alt(&altkey) {
++        let mut old_fd = unlinked_fd as i64;
++        if inodes.get(&data.inode).is_some() {
+             // Swap rather than store so that if this inode already had a
+             // preserved fd (e.g. another hard link was unlinked/overwritten
+             // earlier), we recover and close it instead of leaking it.
+-            let old_fd = data.unlinked_fd.swap(unlinked_fd as i64, Ordering::AcqRel);
+-            if old_fd >= 0 {
+-                unsafe { libc::close(old_fd as RawFd) };
+-            }
+-            // The tracked inode now owns `unlinked_fd` (closed in `forget_one`).
+-            Ok(true)
+-        } else {
+-            // No tracked inode for this (dev, ino): the caller keeps ownership
+-            // of `unlinked_fd` and must close it to avoid a leak.
+-            Ok(false)
++            old_fd = data.unlinked_fd.swap(old_fd, Ordering::AcqRel);
+         }
++        if old_fd >= 0 {
++            unsafe { libc::close(old_fd as RawFd) };
++        }
+     }
+ 
++    /// Call this once the guest has removed a name, so that the next file with it is another one.
++    fn retire(&self, folder: &InodeData, name: &CStr) {
++        if !folder.by_name() {
++            return;
++        }
++        let mut inodes = self.inodes.write().unwrap();
++        let data = inodes.get_alt(&folder.key_of(name.to_bytes())).cloned();
++        if let Some(data) = data {
++            *data.place.lock().unwrap() = Place::Gone;
++            let key = InodeAltKey {
++                ino: data.inode,
++                dev: GONE,
++            };
++            inodes.insert(data.inode, key, data);
++        }
++    }
++
++    /// Call this once the guest has moved a file.
++    fn follow(&self, from: &InodeData, old: &CStr, to: &Arc<InodeData>, new: &CStr) {
++        if !from.by_name() {
++            return;
++        }
++        self.retire(to, new);
++        let mut inodes = self.inodes.write().unwrap();
++        let data = inodes.get_alt(&from.key_of(old.to_bytes())).cloned();
++        if let Some(data) = data {
++            *data.place.lock().unwrap() = Place::Name(Some(to.clone()), new.into());
++            inodes.insert(data.inode, to.key_of(new.to_bytes()), data);
++        }
++    }
++
+     fn do_unlink(
+         &self,
+-        ctx: Context,
+         parent: Inode,
+         name: &CStr,
+         flags: libc::c_int,
+     ) -> io::Result<()> {
+-        let ihandle = self.inode_to_handle(parent, true)?;
++        let path = self.name_to_path(parent, name)?;
++        let parent = self.inodes.read().unwrap().get(&parent).cloned();
++        let folder = parent.ok_or_else(ebadf)?;
++        let parent = folder.clone();
++        let maybe_open = flags != 0 || OPEN_FILES.load(Ordering::Acquire) != 0;
++        let doomed = maybe_open.then(|| self.grab_open_fd(&parent, name, &path)).flatten();
+ 
+-        let (fd, close_fd) = match ihandle {
+-            InodeHandle::Path(c_path) => unsafe {
+-                (
+-                    libc::open(c_path.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC),
+-                    true,
+-                )
+-            },
+-            InodeHandle::Fd(fd) => (fd, false),
+-        };
+-        if fd < 0 {
+-            return Err(io::Error::last_os_error());
+-        }
+-
+-        // After unlinking this inode, we can't keep relying on getting a "/.vol/..." path
+-        // to operate on it. Before unlinking the inode, grab a file descriptor so we can
+-        // still operate on it. This one will be closed on "forget_one".
+-        let unlinked_fd = match self.grab_unlinked_fd(fd, name) {
+-            Ok(fd) => Some(fd),
+-            Err(err) => {
+-                warn!(
+-                    "Couldn't grab a file descriptor for file \"{}\": {err}",
+-                    name.to_string_lossy()
+-                );
+-                None
++        // Whoever deletes a whole folder has it open, and that is faster than going through its path.
++        // ponytail: the link count of a file with more names may be old in a listing of another one's
++        // folder for a second. Exact counts would take a stat for every file that is removed.
++        folder.touch();
++        let folder = folder.last_handle.lock().unwrap().upgrade();
++        let folder = folder.filter(|handle| handle.directory);
++        if let Some(handle) = &folder {
++            let mut listing = handle.dirstream.lock().unwrap();
++            if listing.filled.is_some() {
++                listing.removed.insert(name.to_bytes().into());
+             }
++        }
++        let folder = folder.as_ref().map(|handle| handle.file.read().unwrap());
++        let (at, path) = match &folder {
++            Some(file) => (file.as_raw_fd(), name),
++            None => (libc::AT_FDCWD, path.as_c_str()),
+         };
+-
+         // Safe because this doesn't modify any memory and we check the return value.
+-        let res = unsafe { libc::unlinkat(fd, name.as_ptr(), flags) };
++        let res = unsafe { libc::unlinkat(at, path.as_ptr(), flags) };
+         let err = io::Error::last_os_error();
+ 
+-        if close_fd {
+-            unsafe { libc::close(fd) };
+-        }
+-
+         if res == 0 {
+-            if let Some(unlinked_fd) = unlinked_fd {
+-                match self.store_unlinked_fd(&ctx, unlinked_fd) {
+-                    // The tracked inode took ownership of the fd.
+-                    Ok(true) => {}
+-                    // No tracked inode: we still own the fd and must close it.
+-                    Ok(false) => unsafe {
+-                        libc::close(unlinked_fd);
+-                    },
+-                    Err(err) => {
+-                        unsafe { libc::close(unlinked_fd) };
+-                        warn!("Couldn't store unlinked fd \"{}\": {err}", unlinked_fd);
+-                    }
+-                }
++            if let Some((data, fd)) = doomed {
++                self.store_unlinked_fd(&data, fd);
+             }
++            self.retire(&parent, name);
+             Ok(())
+         } else {
+-            if let Some(unlinked_fd) = unlinked_fd {
+-                unsafe { libc::close(unlinked_fd) };
++            if let Some((_, fd)) = doomed {
++                unsafe { libc::close(fd) };
+             }
+             Err(linux_error(err))
+         }
+@@ -1274,7 +1851,7 @@
+             }
+ 
+             unsafe { libc::close(fd) };
+-            self.lookup(ctx, parent, name)
++            self.find(ctx, parent, name)
+         }
+     }
+ 
+@@ -1313,7 +1890,7 @@
+             let ihandle = InodeHandle::Path(c_path);
+             set_secctx(&ihandle, secctx, false)?
+         };
+-        self.lookup(ctx, parent, name)
++        self.find(ctx, parent, name)
+     }
+ 
+     fn parse_open_flags(&self, flags: i32) -> i32 {
+@@ -1489,6 +2066,7 @@
+                 == refcount
+             {
+                 if new_count == 0 {
++                    FORGOTTEN.fetch_max(data.changed.load(Ordering::Acquire), Ordering::AcqRel);
+                     // If we have unlinked this inode, we have opened a file descriptor to be
+                     // able to operate on it without a path. Close it now.
+                     let fd = data.unlinked_fd.load(Ordering::Acquire);
+@@ -1548,6 +2126,10 @@
+ 
+         let mut inodes = self.inodes.write().unwrap();
+ 
++        let place = match has_numbers(&root) {
++            true => Place::Number,
++            false => Place::Name(None, root),
++        };
+         // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
+         inodes.insert(
+             fuse::ROOT_ID,
+@@ -1555,14 +2137,7 @@
+                 ino: st.st_ino,
+                 dev: st.st_dev,
+             },
+-            Arc::new(InodeData {
+-                inode: fuse::ROOT_ID,
+-                ino: st.st_ino,
+-                dev: st.st_dev,
+-                refcount: AtomicU64::new(2),
+-                unlinked_fd: AtomicI64::new(-1),
+-                read_only_file: Mutex::new(Weak::new()),
+-            }),
++            InodeData::new(fuse::ROOT_ID, st.st_ino, st.st_dev, place, 2),
+         );
+ 
+         let mut opts = FsOptions::empty();
+@@ -1610,74 +2185,7 @@
+     }
+ 
+     fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
+-        let parent_data = self
+-            .inodes
+-            .read()
+-            .unwrap()
+-            .get(&parent)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
+-
+-        let c_path = self.name_to_path(parent, name)?;
+-        let st = lstat(&ctx, self.cfg.ownership(), &c_path, false)?;
+-
+-        debug!(
+-            "lookup: inode={} path={}",
+-            st.st_ino,
+-            c_path.to_str().unwrap()
+-        );
+-
+-        let mut attr_flags: u32 = 0;
+-
+-        if st.st_mode & libc::S_IFMT == libc::S_IFDIR
+-            && self.announce_submounts.load(Ordering::Relaxed)
+-            && (st.st_dev != parent_data.dev)
+-        {
+-            attr_flags |= fuse::ATTR_SUBMOUNT;
+-        }
+-
+-        let altkey = InodeAltKey {
+-            ino: st.st_ino,
+-            dev: st.st_dev,
+-        };
+-        let data = self.inodes.read().unwrap().get_alt(&altkey).cloned();
+-
+-        let inode = if let Some(data) = data {
+-            // Matches with the release store in `forget`.
+-            data.refcount.fetch_add(1, Ordering::Acquire);
+-            data.inode
+-        } else {
+-            // There is a possible race here where 2 threads end up adding the same file
+-            // into the inode list.  However, since each of those will get a unique Inode
+-            // value and unique file descriptors this shouldn't be that much of a problem.
+-            let inode = self.inode_alloc.next();
+-            self.inodes.write().unwrap().insert(
+-                inode,
+-                InodeAltKey {
+-                    ino: st.st_ino,
+-                    dev: st.st_dev,
+-                },
+-                Arc::new(InodeData {
+-                    inode,
+-                    ino: st.st_ino,
+-                    dev: st.st_dev,
+-                    refcount: AtomicU64::new(1),
+-                    unlinked_fd: AtomicI64::new(-1),
+-                    read_only_file: Mutex::new(Weak::new()),
+-                }),
+-            );
+-
+-            inode
+-        };
+-
+-        Ok(Entry {
+-            inode,
+-            generation: 0,
+-            attr: st,
+-            attr_flags,
+-            attr_timeout: self.cfg.attr_timeout,
+-            entry_timeout: self.cfg.entry_timeout,
+-        })
++        self.find(ctx, parent, name)
+     }
+ 
+     fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
+@@ -1733,6 +2241,7 @@
+         // Safe because this doesn't modify any memory and we check the return value.
+         let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
+         if res == 0 {
++            self.name_added(parent);
+             let ihandle = InodeHandle::Path(c_path);
+             // Set security context
+             if let Some(secctx) = extensions.secctx {
+@@ -1749,14 +2258,14 @@
+                     Some(mode & !umask),
+                 )?;
+             }
+-            self.lookup(ctx, parent, name)
++            self.find(ctx, parent, name)
+         } else {
+-            Err(linux_error(io::Error::last_os_error()))
++            Err(stale(linux_error(io::Error::last_os_error())))
+         }
+     }
+ 
+-    fn rmdir(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+-        self.do_unlink(ctx, parent, name, libc::AT_REMOVEDIR)
++    fn rmdir(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
++        self.do_unlink(parent, name, libc::AT_REMOVEDIR)
+     }
+ 
+     fn readdir<F>(
+@@ -1777,7 +2286,8 @@
+             handle,
+             size,
+             offset,
+-            |mut entry, may_have_override| {
++            false,
++            |mut entry, may_have_override, _| {
+                 if may_have_override {
+                     if path.is_empty() {
+                         path = self.name_to_path(inode, c"")?.into_bytes();
+@@ -1815,11 +2325,24 @@
+     where
+         F: FnMut(DirEntry, Entry) -> io::Result<usize>,
+     {
+-        self.do_readdir(inode, handle, size, offset, |mut dir_entry, _| {
+-            // The directory stream keeps each name without a NUL, and without "." and "..".
+-            let name = CString::new(dir_entry.name).map_err(|_| einval())?;
+-            let entry = match self.lookup(ctx, inode, &name) {
+-                Ok(entry) => entry,
++        let parent = self.inodes.read().unwrap().get(&inode).cloned();
++        let parent = parent.ok_or_else(ebadf)?;
++        if offset == 0 {
++            *parent.listed.lock().unwrap() = Some(Instant::now());
++        }
++        self.do_readdir(inode, handle, size, offset, true, |mut dir_entry, _, stat| {
++            let age = stat.map_or(Duration::ZERO, |(_, age)| age);
++            let stat = match stat {
++                Some((st, _)) => Ok(self.cfg.owned(&ctx, st)),
++                None => {
++                    // The directory stream keeps each name without a NUL, and without "." and "..".
++                    let name = CString::new(dir_entry.name).map_err(|_| einval())?;
++                    let path = self.name_to_path(inode, &name)?;
++                    lstat(&ctx, self.cfg.ownership(), &path, false)
++                }
++            };
++            let mut entry = match stat {
++                Ok(st) => self.entry(&parent, dir_entry.name, st, true),
+                 // A name removed since the directory was read still lists, without attributes,
+                 // instead of ending the reply early.
+                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+@@ -1827,6 +2350,8 @@
+                 }
+                 Err(e) => return Err(e),
+             };
++            entry.attr_timeout = entry.attr_timeout.saturating_sub(age);
++            entry.entry_timeout = entry.entry_timeout.saturating_sub(age);
+             dir_entry.type_ = u32::from(mode_to_dir_type(entry.attr.st_mode));
+             let looked_up = entry.inode;
+             match add_entry(dir_entry, entry) {
+@@ -1905,7 +2430,7 @@
+             )
+         };
+         if fd < 0 {
+-            return Err(linux_error(io::Error::last_os_error()));
++            return Err(stale(linux_error(io::Error::last_os_error())));
+         }
+         let ihandle = InodeHandle::Fd(fd);
+ 
+@@ -1938,29 +2463,35 @@
+         // Safe because we just opened this fd.
+         let file = Arc::new(RwLock::new(unsafe { File::from_raw_fd(fd) }));
+ 
+-        let entry = self.lookup(ctx, parent, name)?;
++        let st = fstat(&ctx, self.cfg.ownership(), fd, false)?;
++        let inode_data = |inode| self.inodes.read().unwrap().get(&inode).cloned();
++        let exact = flags & libc::O_EXCL != 0;
++        let folder = inode_data(parent).ok_or_else(ebadf)?;
++        if exact {
++            self.retire(&folder, name);
++        }
++        let entry = self.entry(&folder, name.to_bytes(), st, exact);
+ 
+         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
+-        let data = HandleData {
+-            inode: entry.inode,
+-            file,
+-            dirstream: Mutex::new(DirStream::new()),
+-        };
++        let data = inode_data(entry.inode).ok_or_else(ebadf)?;
++        data.opened(version(&st));
++        data.touch();
++        self.name_added(parent);
++        let data = HandleData::new(data, file, false);
++        self.handles.write().unwrap().insert(handle, data);
+ 
+-        self.handles.write().unwrap().insert(handle, Arc::new(data));
+-
+         let mut opts = OpenOptions::empty();
+         match self.cfg.cache_policy {
+             CachePolicy::Never => opts |= OpenOptions::DIRECT_IO,
+             CachePolicy::Always => opts |= OpenOptions::KEEP_CACHE,
+-            _ => {}
++            _ => opts.set(OpenOptions::NOFLUSH, !self.writeback.load(Ordering::Relaxed)),
+         };
+ 
+         Ok((entry, Some(handle), opts))
+     }
+ 
+-    fn unlink(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
+-        self.do_unlink(ctx, parent, name, 0)
++    fn unlink(&self, _ctx: Context, parent: Inode, name: &CStr) -> io::Result<()> {
++        self.do_unlink(parent, name, 0)
+     }
+ 
+     fn read<W: io::Write + ZeroCopyWriter>(
+@@ -1975,14 +2506,7 @@
+         _flags: u32,
+     ) -> io::Result<usize> {
+         debug!("read: {inode:?}");
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
+ 
+         // This is safe because write_from uses preadv64, so the underlying file descriptor
+         // offset is not affected by this operation.
+@@ -2003,16 +2527,10 @@
+         kill_priv: bool,
+         flags: u32,
+     ) -> io::Result<usize> {
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
+ 
+         let f = data.file.read().unwrap();
++        let before = host_stat(&f);
+         // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared
+         // mapping lands at its offset like it should. The guest's own appends must land
+         // after anything the host appended in the meantime, though, so send them through
+@@ -2051,6 +2569,15 @@
+             }
+         }
+ 
++        data.data.touch();
++        if let (Some(before), Ok(written)) = (before, &result)
++            && let Some(after) = host_stat(&f)
++            // An append lands elsewhere than the guest thinks if the host appended something too.
++            && after.st_size == before.st_size.max(offset as i64 + *written as i64)
++        {
++            data.data.changed_by_guest(&before, &after);
++        }
++
+         result
+     }
+ 
+@@ -2072,22 +2599,32 @@
+         valid: SetattrValid,
+     ) -> io::Result<(bindings::stat64, Duration)> {
+         // If we have a handle then use it otherwise get a new fd from the inode.
+-        let ihandle = if let Some(handle) = handle {
+-            let hd = self
+-                .handles
+-                .read()
+-                .unwrap()
+-                .get(&handle)
+-                .filter(|hd| hd.inode == inode)
+-                .cloned()
+-                .ok_or_else(ebadf)?;
+-
++        let data = self.inodes.read().unwrap().get(&inode).cloned();
++        let data = data.ok_or_else(ebadf)?;
++        let open;
++        let ihandle = if let Some(handle) = handle.filter(|handle| *handle != 0) {
++            let hd = self.handle_data(inode, handle)?;
+             let fd = hd.file.write().unwrap().as_raw_fd();
+             InodeHandle::Fd(fd)
+         } else {
+-            self.inode_to_handle(inode, true)?
++            // The guest closes files in the background, so one that it just wrote is often still
++            // open here, which makes this faster than going through its path.
++            open = data.last_handle.lock().unwrap().upgrade();
++            match &open {
++                Some(hd) if !valid.contains(SetattrValid::SIZE) => {
++                    InodeHandle::Fd(hd.file.read().unwrap().as_raw_fd())
++                }
++                _ => self.inode_to_handle(inode, true)?,
++            }
+         };
+ 
++        // Has the guest cached nothing, there is nothing to compare.
++        let cached = data.cached.lock().unwrap().version != Version::default();
++        let before = match cached {
++            true => Some(istat(&ctx, self.cfg.ownership(), &ihandle, false).map_err(stale)?),
++            false => None,
++        };
++
+         if valid.contains(SetattrValid::MODE) {
+             set_stat(
+                 &ctx,
+@@ -2096,7 +2633,8 @@
+                 None,
+                 None,
+                 Some(attr.st_mode as u32),
+-            )?
++            )
++            .map_err(stale)?
+         }
+ 
+         if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
+@@ -2214,21 +2752,29 @@
+             }
+ 
+             // Safe because this doesn't modify any memory and we check the return value.
+-            let res = match ihandle {
+-                InodeHandle::Fd(fd) => unsafe { libc::futimens(fd, tvs.as_ptr()) },
++            let res = match &ihandle {
++                InodeHandle::Fd(fd) => unsafe { libc::futimens(*fd, tvs.as_ptr()) },
+                 InodeHandle::Path(c_path) => unsafe {
+-                    let fd = libc::open(c_path.as_ptr(), libc::O_SYMLINK | libc::O_CLOEXEC);
+-                    let res = libc::futimens(fd, tvs.as_ptr());
+-                    libc::close(fd);
+-                    res
++                    libc::utimensat(
++                        libc::AT_FDCWD,
++                        c_path.as_ptr(),
++                        tvs.as_ptr(),
++                        libc::AT_SYMLINK_NOFOLLOW,
++                    )
+                 },
+             };
+             if res < 0 {
+-                return Err(io::Error::last_os_error());
++                return Err(stale(linux_error(io::Error::last_os_error())));
+             }
+         }
+ 
+-        self.do_getattr(&ctx, inode)
++        data.touch();
++        let mut st = istat(&ctx, self.cfg.ownership(), &ihandle, false)?;
++        if let Some(before) = before {
++            data.changed_by_guest(&before, &st);
++        }
++        st.st_flags = data.own(&st);
++        Ok((st, self.attr_timeout(inode, &st)))
+     }
+ 
+     fn rename(
+@@ -2256,6 +2802,9 @@
+ 
+         let old_cpath = self.name_to_path(olddir, oldname)?;
+         let new_cpath = self.name_to_path(newdir, newname)?;
++        let inode_data = |inode| self.inodes.read().unwrap().get(&inode).cloned();
++        let from = inode_data(olddir).ok_or_else(ebadf)?;
++        let to = inode_data(newdir).ok_or_else(ebadf)?;
+ 
+         // macOS addresses inodes by their volfs path ("/.vol/{dev}/{ino}"),
+         // which only resolves while the inode still has a directory entry. A
+@@ -2270,44 +2819,31 @@
+         // it *before* the rename, while its entry still exists. RENAME_SWAP
+         // keeps both inodes linked and RENAME_EXCL never overwrites, so skip
+         // those; best-effort otherwise (a non-overwriting rename finds nothing).
+-        let doomed_fd = if (flags as i32)
++        let doomed = if (flags as i32)
+             & (bindings::LINUX_RENAME_EXCHANGE | bindings::LINUX_RENAME_NOREPLACE)
+             == 0
+         {
+-            match self.inode_to_handle(newdir, true) {
+-                Ok(InodeHandle::Path(newdir_cpath)) => {
+-                    let newdir_fd = unsafe {
+-                        libc::open(newdir_cpath.as_ptr(), libc::O_NOFOLLOW | libc::O_CLOEXEC)
+-                    };
+-                    if newdir_fd < 0 {
+-                        None
+-                    } else {
+-                        let grabbed = self.grab_unlinked_fd(newdir_fd, newname).ok();
+-                        unsafe { libc::close(newdir_fd) };
+-                        grabbed
+-                    }
+-                }
+-                Ok(InodeHandle::Fd(newdir_fd)) => self.grab_unlinked_fd(newdir_fd, newname).ok(),
+-                Err(_) => None,
+-            }
++            self.grab_open_fd(&to, newname, &new_cpath)
+         } else {
+             None
+         };
+ 
++        let before = lstat(&ctx, self.cfg.ownership(), &old_cpath, false);
+         let res = unsafe { libc::renamex_np(old_cpath.as_ptr(), new_cpath.as_ptr(), mflags) };
+         if res == 0 {
++            self.name_added(olddir);
++            self.name_added(newdir);
+             // If the rename overwrote a tracked inode, hand its preserved fd to
+             // the inode store so later ops resolve by fd, not the vanished path.
+-            // `store_unlinked_fd` takes ownership only when that inode is
+-            // tracked; close the fd ourselves otherwise so it is never leaked.
+-            if let Some(fd) = doomed_fd {
+-                match self.store_unlinked_fd(&ctx, fd) {
+-                    Ok(true) => {}
+-                    Ok(false) | Err(_) => unsafe {
+-                        libc::close(fd);
+-                    },
+-                }
++            if let Some((data, fd)) = doomed {
++                self.store_unlinked_fd(&data, fd);
+             }
++            if mflags & libc::RENAME_SWAP == 0 {
++                self.follow(&from, oldname, &to, newname);
++            } else {
++                self.retire(&from, oldname);
++                self.retire(&to, newname);
++            }
+ 
+             if ((flags as i32) & bindings::LINUX_RENAME_WHITEOUT) != 0 {
+                 let (host_mode, complete) = match self.cfg.semantics {
+@@ -2343,12 +2879,17 @@
+                 }
+             }
+ 
+-            let entry = self.lookup(ctx, newdir, newname)?;
++            let entry = self.find(ctx, newdir, newname)?;
++            let moved = self.inodes.read().unwrap().get(&entry.inode).cloned();
++            if let (Some(moved), Ok(before)) = (moved, before) {
++                moved.changed_by_guest(&before, &entry.attr);
++            }
++            self.touched(entry.inode);
+             self.forget(ctx, entry.inode, 1);
+ 
+             Ok(())
+         } else {
+-            if let Some(fd) = doomed_fd {
++            if let Some((_, fd)) = doomed {
+                 // The rename failed; nothing was overwritten. Drop the fd.
+                 unsafe { libc::close(fd) };
+             }
+@@ -2366,6 +2907,7 @@
+         umask: u32,
+         extensions: Extensions,
+     ) -> io::Result<Entry> {
++        self.name_added(parent);
+         match self.cfg.semantics {
+             PermissionSemantics::LinuxComplete => {
+                 self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
+@@ -2393,9 +2935,16 @@
+         // Safe because this doesn't modify any memory and we check the return value.
+         let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
+         if res == 0 {
+-            self.lookup(ctx, newparent, newname)
++            self.touched(inode);
++            self.name_added(newparent);
++            self.find(ctx, newparent, newname)
+         } else {
+-            Err(linux_error(io::Error::last_os_error()))
++            let err = io::Error::last_os_error();
++            Err(match err.raw_os_error() {
++                // What Linux says on a disk without hard links. Programs then make a copy.
++                Some(libc::ENOTSUP) => io::Error::from_raw_os_error(LINUX_EPERM),
++                _ => linux_error(err),
++            })
+         }
+     }
+ 
+@@ -2412,6 +2961,7 @@
+         // Safe because this doesn't modify any memory and we check the return value.
+         let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
+         if res == 0 {
++            self.name_added(parent);
+             let ihandle = InodeHandle::Path(c_path);
+ 
+             // Set security context
+@@ -2419,7 +2969,7 @@
+                 set_secctx(&ihandle, secctx, true)?
+             };
+ 
+-            let mut entry = self.lookup(ctx, parent, name)?;
++            let mut entry = self.find(ctx, parent, name)?;
+             if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
+                 let mode = libc::S_IFLNK | 0o777;
+                 set_stat(
+@@ -2436,7 +2986,7 @@
+             }
+             Ok(entry)
+         } else {
+-            Err(linux_error(io::Error::last_os_error()))
++            Err(stale(linux_error(io::Error::last_os_error())))
+         }
+     }
+ 
+@@ -2456,46 +3006,13 @@
+             },
+         };
+         if res < 0 {
+-            return Err(linux_error(io::Error::last_os_error()));
++            return Err(stale(linux_error(io::Error::last_os_error())));
+         }
+ 
+         buf.resize(res as usize, 0);
+         Ok(buf)
+     }
+ 
+-    fn flush(
+-        &self,
+-        _ctx: Context,
+-        inode: Inode,
+-        handle: Handle,
+-        _lock_owner: u64,
+-    ) -> io::Result<()> {
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
+-
+-        // Since this method is called whenever an fd is closed in the client, we can emulate that
+-        // behavior by doing the same thing (dup-ing the fd and then immediately closing it). Safe
+-        // because this doesn't modify any memory and we check the return values.
+-        unsafe {
+-            let newfd = libc::dup(data.file.write().unwrap().as_raw_fd());
+-            if newfd < 0 {
+-                return Err(linux_error(io::Error::last_os_error()));
+-            }
+-
+-            if libc::close(newfd) < 0 {
+-                Err(linux_error(io::Error::last_os_error()))
+-            } else {
+-                Ok(())
+-            }
+-        }
+-    }
+-
+     fn fsync(
+         &self,
+         _ctx: Context,
+@@ -2503,14 +3020,7 @@
+         _datasync: bool,
+         handle: Handle,
+     ) -> io::Result<()> {
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
+ 
+         let fd = data.file.write().unwrap().as_raw_fd();
+ 
+@@ -2647,6 +3157,7 @@
+         };
+ 
+         if res == 0 {
++            self.touched(inode);
+             Ok(())
+         } else {
+             Err(linux_error(io::Error::last_os_error()))
+@@ -2821,6 +3332,7 @@
+             InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
+         };
+         if res == 0 {
++            self.touched(inode);
+             Ok(())
+         } else {
+             Err(linux_error(io::Error::last_os_error()))
+@@ -2836,14 +3348,8 @@
+         offset: u64,
+         length: u64,
+     ) -> io::Result<()> {
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
++        data.data.touch();
+ 
+         let fd = data.file.write().unwrap().as_raw_fd();
+ 
+@@ -2930,14 +3436,7 @@
+         offset: u64,
+         whence: u32,
+     ) -> io::Result<u64> {
+-        let data = self
+-            .handles
+-            .read()
+-            .unwrap()
+-            .get(&handle)
+-            .filter(|hd| hd.inode == inode)
+-            .cloned()
+-            .ok_or_else(ebadf)?;
++        let data = self.handle_data(inode, handle)?;
+ 
+         // SEEK_DATA and SEEK_HOLE have slightly different semantics
+         // in Linux vs. macOS, which means we can't support them.
+--- krun-devices/src/virtio/fs/macos/watch.rs
++++ krun-devices/src/virtio/fs/macos/watch.rs
+@@ -0,0 +1,58 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
++//! Folders whose changes the embedder follows, for example with FSEvents, and passes on to the
++//! guest. The guest may then keep what it learned below them for much longer.
++
++use std::collections::BTreeSet;
++use std::sync::atomic::{AtomicU64, Ordering};
++use std::sync::{RwLock, Weak};
++use std::time::Duration;
++
++use super::passthrough::{InodeAltKey, Inodes};
++
++/// Cache time below a watched folder. It bounds how long a change nobody reported goes unnoticed.
++pub(super) const LONG: Duration = Duration::from_secs(60);
++
++static ROOTS: RwLock<BTreeSet<(i32, u64)>> = RwLock::new(BTreeSet::new());
++static SHARES: RwLock<Vec<Weak<Inodes>>> = RwLock::new(Vec::new());
++static CHANGES: AtomicU64 = AtomicU64::new(0);
++
++/// Replaces the watched folders, given as (device, inode). Start watching a folder before adding
++/// it here. After removing one, make the guest drop its caches: they may still be long-lived.
++pub fn set_roots(roots: BTreeSet<(i32, u64)>) {
++    let mut current = ROOTS.write().unwrap();
++    let removed = !current.is_subset(&roots);
++    *current = roots;
++    for inodes in SHARES.read().unwrap().iter().filter_map(Weak::upgrade) {
++        for data in inodes.read().unwrap().values() {
++            if current.contains(&(data.dev, data.ino)) {
++                data.watched.store(true, Ordering::Relaxed);
++            } else if removed {
++                // Lookups from a remaining root set it again on their way down.
++                data.watched.store(false, Ordering::Relaxed);
++            }
++        }
++    }
++}
++
++/// Whether the guest may have cached something in this folder. Counts as noticing a change, so
++/// call it for every change before passing it on.
++pub fn changed_in(dev: i32, ino: u64) -> bool {
++    CHANGES.fetch_add(1, Ordering::AcqRel);
++    let key = InodeAltKey { ino, dev };
++    let shares = SHARES.read().unwrap();
++    let mut shares = shares.iter().filter_map(Weak::upgrade);
++    shares.any(|inodes| inodes.read().unwrap().get_alt(&key).is_some())
++}
++
++pub(super) fn changes() -> u64 {
++    CHANGES.load(Ordering::Acquire)
++}
++
++pub(super) fn is_root(dev: i32, ino: u64) -> bool {
++    ROOTS.read().unwrap().contains(&(dev, ino))
++}
++
++pub(super) fn add_share(inodes: Weak<Inodes>) {
++    SHARES.write().unwrap().push(inodes);
++}
+--- krun-devices/src/virtio/fs/worker.rs
++++ krun-devices/src/virtio/fs/worker.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ #[cfg(target_os = "macos")]
+ use crossbeam_channel::Sender;
+ #[cfg(target_os = "macos")]
+@@ -5,6 +7,7 @@
+ 
+ #[cfg(unix)]
+ use std::os::fd::AsRawFd;
++use std::mem::size_of;
+ use std::sync::Arc;
+ use std::thread;
+ #[cfg(windows)]
+@@ -17,6 +20,7 @@
+ use super::super::{FsError, Queue};
+ use super::augment_fs::AugmentFs;
+ use super::descriptor_utils::{Reader, Writer};
++use super::fuse::OutHeader;
+ use super::null_fs::NullFs;
+ use super::passthrough::PassthroughFs;
+ use super::read_only::PassthroughFsRo;
+@@ -217,9 +221,13 @@
+                 error!("failed to add used elements to the queue: {e:?}");
+             }
+ 
+-            if queue.needs_notification(&self.mem).unwrap() {
++            // Nobody waits for a release or a forget, so one interrupt does for all of them.
++            if len > size_of::<OutHeader>() && queue.needs_notification(&self.mem).unwrap() {
+                 self.interrupt.signal_used_queue();
+             }
++        }
++        if queue.needs_notification(&self.mem).unwrap() {
++            self.interrupt.signal_used_queue();
+         }
+     }
+ }
+--- krun-devices/src/virtio/linux_errno.rs
++++ krun-devices/src/virtio/linux_errno.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ #![allow(unused)]
+ 
+ pub const LINUX_EPERM: i32 = 1;
+@@ -246,7 +248,7 @@
+         libc::ENOSTR => LINUX_ENOSTR,
+         libc::EPROTO => LINUX_EPROTO,
+         libc::ETIME => LINUX_ETIME,
+-        libc::EOPNOTSUPP => LINUX_EOPNOTSUPP,
++        libc::EOPNOTSUPP | libc::ENOTSUP => LINUX_EOPNOTSUPP,
+         libc::ENOTRECOVERABLE => LINUX_ENOTRECOVERABLE,
+         libc::EOWNERDEAD => LINUX_EOWNERDEAD,
+         _ => LINUX_EIO,
+--- krun-devices/src/virtio/queue.rs
++++ krun-devices/src/virtio/queue.rs
+@@ -4,6 +4,7 @@
+ // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::cmp::min;
+ use std::fmt::{self, Debug, Display};
+@@ -533,6 +534,14 @@
+ 
+         DescriptorChain::checked_new(mem, self.desc_table, self.actual_size(), desc_index)
+             .inspect(|_| self.next_avail += Wrapping(1))
++    }
++
++    /// `pop`, and when nothing is there, the driver will announce what it adds next.
++    pub fn pop_or_ask<'b>(&mut self, mem: &'b GuestMemoryMmap) -> Option<DescriptorChain<'b>> {
++        if self.is_empty(mem) && !self.enable_notification(mem).unwrap_or(false) {
++            return None;
++        }
++        self.pop(mem)
+     }
+ 
+     /// Undo the effects of the last `self.pop()` call.
+--- krun-devices/src/virtio/vsock/device.rs
++++ krun-devices/src/virtio/vsock/device.rs
+@@ -4,13 +4,16 @@
+ // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::collections::HashMap;
+ use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
++use std::time::{Duration, Instant};
+ 
+ use utils::byte_order;
+ use utils::eventfd::EventFd;
++use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+ use vm_memory::GuestMemoryMmap;
+ 
+ use super::super::{
+@@ -33,8 +36,13 @@
+ ///   them available.
+ pub(crate) const AVAIL_FEATURES: u64 = (1 << uapi::VIRTIO_F_VERSION_1 as u64)
+     | (1 << uapi::VIRTIO_F_IN_ORDER as u64)
++    | (1 << VIRTIO_RING_F_EVENT_IDX)
+     | (1 << uapi::VIRTIO_VSOCK_F_DGRAM);
+ 
++/// From this size on, data counts as part of a stream that goes on.
++const BULK: u32 = 32 << 10;
++const LINGER: Duration = Duration::from_micros(30);
++
+ pub struct Vsock {
+     cid: u64,
+     pub(crate) muxer: VsockMuxer,
+@@ -107,7 +115,7 @@
+             .as_ref()
+             .expect("queue_rx should exist when activated");
+         let mut queue_rx = queue_rx.lock().unwrap();
+-        while let Some(head) = queue_rx.pop(mem) {
++        while let Some(head) = queue_rx.pop_or_ask(mem) {
+             debug!("process_rx inside while");
+             let used_len = match VsockPacket::from_rx_virtq_head(&head) {
+                 Ok(mut pkt) => {
+@@ -136,6 +144,20 @@
+         have_used
+     }
+ 
++    /// Interrupts the guest if it waits for what one of the queues has for it.
++    pub(crate) fn signal_used_queues(&self) {
++        let DeviceState::Activated(mem, interrupt) = &self.device_state else {
++            return;
++        };
++        let waits = |queue: &Option<Arc<Mutex<VirtQueue>>>| {
++            let mut queue = queue.as_ref().unwrap().lock().unwrap();
++            queue.needs_notification(mem).unwrap_or(true)
++        };
++        if waits(&self.queue_rx) | waits(&self.queue_tx) {
++            interrupt.signal_used_queue();
++        }
++    }
++
+     /// Walk the driver-provided TX queue buffers, package them up as vsock packets, and process
+     /// them. Return `true` if descriptors have been added to the used ring, and `false` otherwise.
+     pub fn process_stream_tx(&mut self) -> bool {
+@@ -153,36 +175,71 @@
+             .as_ref()
+             .expect("queue_tx should exist when activated");
+         let mut queue_tx = queue_tx.lock().unwrap();
+-        while let Some(head) = queue_tx.pop(mem) {
+-            let pkt = match VsockPacket::from_tx_virtq_head(&head) {
+-                Ok(pkt) => pkt,
+-                Err(e) => {
++        // Data that continues the packet before it is sent together with that.
++        let mut run: Option<VsockPacket> = None;
++        let mut heads = Vec::new();
++        // Descriptors that the guest does not know it has back.
++        let mut unannounced = 0;
++        loop {
++            let next = queue_tx.pop(mem).map(|head| {
++                let pkt = VsockPacket::from_tx_virtq_head(&head);
++                (head.index, pkt)
++            });
++            if let (Some(run), Some((index, Ok(pkt)))) = (&mut run, &next)
++                && run.absorb(pkt)
++            {
++                heads.push(*index);
++                continue;
++            }
++
++            let mut bulk = false;
++            if let Some(pkt) = run.take() {
++                let sent = if pkt.type_() == uapi::VSOCK_TYPE_DGRAM {
++                    self.muxer.send_dgram_pkt(&pkt)
++                } else {
++                    self.muxer.send_stream_pkt(&pkt)
++                };
++                debug_assert!(sent.is_ok());
++                bulk = pkt.len() >= BULK;
++                unannounced += heads.len() + pkt.slices().len();
++                have_used = true;
++                for index in heads.drain(..) {
++                    if let Err(e) = queue_tx.add_used(mem, index, 0) {
++                        error!("failed to add used elements to the queue: {e:?}");
++                    }
++                }
++            }
++            match next {
++                Some((index, Ok(pkt))) => {
++                    heads.push(index);
++                    run = Some(pkt);
++                }
++                Some((index, Err(e))) => {
+                     error!("error reading TX packet: {e:?}");
+                     have_used = true;
+-                    if let Err(e) = queue_tx.add_used(mem, head.index, 0) {
++                    if let Err(e) = queue_tx.add_used(mem, index, 0) {
+                         error!("failed to add used elements to the queue: {e:?}");
+                     }
+-                    continue;
+                 }
+-            };
+-
+-            if pkt.type_() == uapi::VSOCK_TYPE_DGRAM {
+-                debug!("process_stream_tx() is DGRAM");
+-                if self.muxer.send_dgram_pkt(&pkt).is_err() {
+-                    queue_tx.undo_pop();
+-                    break;
++                None => {
++                    // In a stream of data the next packet is about to come. To look for it here
++                    // for a moment saves the guest an exit and this thread a sleep.
++                    let start = Instant::now();
++                    while bulk && queue_tx.is_empty(mem) && start.elapsed() < LINGER {
++                        std::hint::spin_loop();
++                    }
++                    if queue_tx.is_empty(mem) && !queue_tx.enable_notification(mem).unwrap_or(false)
++                    {
++                        break;
++                    }
+                 }
+-            } else {
+-                debug!("process_stream_tx() is STREAM");
+-                if self.muxer.send_stream_pkt(&pkt).is_err() {
+-                    queue_tx.undo_pop();
+-                    break;
+-                }
+             }
+-
+-            have_used = true;
+-            if let Err(e) = queue_tx.add_used(mem, head.index, 0) {
+-                error!("failed to add used elements to the queue: {e:?}");
++            // The guest may wait for room, but an interrupt for each packet would slow it down.
++            if unannounced >= usize::from(queue_tx.actual_size() / 4) {
++                unannounced = 0;
++                if queue_tx.needs_notification(mem).unwrap_or(true) {
++                    self.device_state.signal_used_queue();
++                }
+             }
+         }
+ 
+--- krun-devices/src/virtio/vsock/event_handler.rs
++++ krun-devices/src/virtio/vsock/event_handler.rs
+@@ -4,6 +4,7 @@
+ // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ #[cfg(unix)]
+ use std::os::unix::io::AsRawFd;
+@@ -150,7 +151,7 @@
+             }
+             if raise_irq {
+                 debug!("raising IRQ");
+-                self.device_state.signal_used_queue();
++                self.signal_used_queues();
+             }
+         } else {
+             warn!("The device is not yet activated. Spurious event received: {source:?}");
+--- krun-devices/src/virtio/vsock/mod.rs
++++ krun-devices/src/virtio/vsock/mod.rs
+@@ -4,6 +4,7 @@
+ // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ mod device;
+ mod event_handler;
+@@ -32,6 +33,8 @@
+ pub use self::defs::TsiFlags;
+ pub use self::defs::uapi::VIRTIO_ID_VSOCK as TYPE_VSOCK;
+ pub use self::device::Vsock;
++#[cfg(unix)]
++pub use self::muxer_thread::connect_to_guest;
+ 
+ use bitflags::bitflags;
+ use vm_memory::GuestMemoryError;
+--- krun-devices/src/virtio/vsock/muxer.rs
++++ krun-devices/src/virtio/vsock/muxer.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::collections::HashMap;
+ #[cfg(unix)]
+ use std::ffi::OsStr;
+@@ -139,7 +141,7 @@
+     let mut delivered = !packets.is_empty();
+     for rx in packets {
+         let mut queue = queue_mutex.lock().unwrap();
+-        if let Some(head) = queue.pop(mem) {
++        if let Some(head) = queue.pop_or_ask(mem) {
+             match VsockPacket::from_rx_virtq_head(&head) {
+                 Ok(mut pkt) => {
+                     rx_to_pkt(cid, rx, &mut pkt);
+@@ -165,6 +167,17 @@
+     delivered
+ }
+ 
++/// Interrupts the guest unless it is still busy with what it got before.
++pub(super) fn signal(
++    interrupt: &InterruptTransport,
++    queue: &Mutex<VirtQueue>,
++    mem: &GuestMemoryMmap,
++) {
++    if queue.lock().unwrap().needs_notification(mem).unwrap_or(true) {
++        interrupt.signal_used_queue();
++    }
++}
++
+ fn queue_or_warn(rxq_mutex: &Arc<Mutex<MuxerRxQ>>, rx: MuxerRx) -> bool {
+     if rxq_mutex.lock().unwrap().push(rx) {
+         true
+@@ -374,9 +387,10 @@
+         }
+ 
+         if update.signal_queue
+-            && let Some(interrupt) = &self.interrupt
++            && let (Some(interrupt), Some(queue), Some(mem)) =
++                (&self.interrupt, &self.queue, &self.mem)
+         {
+-            interrupt.signal_used_queue();
++            signal(interrupt, queue, mem);
+         }
+     }
+ 
+--- krun-devices/src/virtio/vsock/muxer_thread.rs
++++ krun-devices/src/virtio/vsock/muxer_thread.rs
+@@ -1,6 +1,9 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
++use std::any::Any;
+ use std::collections::{HashMap, HashSet};
+ #[cfg(unix)]
+-use std::os::unix::io::{AsRawFd, RawFd};
++use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
+ use std::path::PathBuf;
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+@@ -8,11 +11,11 @@
+ use utils::windows::{AsRawFd, RawFd};
+ 
+ use super::super::Queue as VirtQueue;
+-use super::muxer::{MuxerRx, push_packet};
++use super::muxer::{MuxerRx, push_packet, signal};
+ use super::muxer_rxq::{MuxerRxQ, rx_to_pkt};
+ use super::packet::VsockPacket;
+ use super::proxy::{NewProxyType, Proxy, ProxyRemoval, ProxyUpdate};
+-use super::proxy_map::{ProxyKey, ProxyMap, RX_AVAILABLE_TOKEN};
++use super::proxy_map::{ProxyKey, ProxyMap, ProxyTable, RX_AVAILABLE_TOKEN};
+ use super::tsi_stream::TsiStreamProxy;
+ 
+ use crate::virtio::InterruptTransport;
+@@ -24,6 +27,36 @@
+ use utils::eventfd::EventFd;
+ use vm_memory::GuestMemoryMmap;
+ 
++/// Host sockets on their way to the guest, and what tells the muxer about them.
++#[cfg(unix)]
++static HANDOFF: Mutex<(Vec<Handoff>, Option<EventFd>)> = Mutex::new((Vec::new(), None));
++
++#[cfg(unix)]
++struct Handoff {
++    port: u32,
++    first: Vec<u8>,
++    socket: OwnedFd,
++    guard: Box<dyn Any + Send>,
++}
++
++/// Connects a stream socket of the host, such as a TCP connection it accepted, to a port that the
++/// guest listens on, without a Unix socket and two more copies in between. The guest gets `first`
++/// before anything from the socket. `guard` is dropped when the connection ends.
++// ponytail: for the only VM of this process. More would need a handle for each device.
++#[cfg(unix)]
++pub fn connect_to_guest(port: u32, first: Vec<u8>, socket: OwnedFd, guard: Box<dyn Any + Send>) {
++    let mut handoff = HANDOFF.lock().unwrap();
++    handoff.0.push(Handoff {
++        port,
++        first,
++        socket,
++        guard,
++    });
++    if let Some(muxer) = &handoff.1 {
++        let _ = muxer.write(1);
++    }
++}
++
+ pub struct MuxerThread {
+     cid: u64,
+     pub epoll: Epoll,
+@@ -94,7 +127,7 @@
+         let mut drained = false;
+ 
+         while !rxq.is_empty() {
+-            let Some(head) = queue.pop(&self.mem) else {
++            let Some(head) = queue.pop_or_ask(&self.mem) else {
+                 break;
+             };
+             let used_len = if let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head) {
+@@ -204,28 +237,58 @@
+                     self.rxq.clone(),
+                 )),
+             };
+-            let new_key = proxies.insert(new_id, new_proxy);
+-            let announced = proxies
+-                .get(&new_id)
+-                .is_some_and(|proxy| proxy.lock().unwrap().push_op_request());
+-            if !announced {
+-                // Without the request the guest can never learn of the
+-                // connection, so nothing would release the proxy or its
+-                // descriptor; close the accepted socket instead of holding
+-                // it until teardown.
+-                proxies.remove(new_key);
+-                warn!("dropping accepted connection {new_id}: guest RX queue is full");
+-            } else {
+-                should_signal = true;
+-            }
++            should_signal |= Self::announce(&mut proxies, new_id, new_proxy);
+         }
+ 
+         if should_signal {
+             debug!("signal IRQ");
+-            self.interrupt.signal_used_queue();
++            signal(&self.interrupt, &self.queue, &self.mem);
+         }
+     }
+ 
++    fn announce(proxies: &mut ProxyTable, new_id: u64, new_proxy: Box<dyn Proxy>) -> bool {
++        let new_key = proxies.insert(new_id, new_proxy);
++        let announced = proxies
++            .get(&new_id)
++            .is_some_and(|proxy| proxy.lock().unwrap().push_op_request());
++        if !announced {
++            // Without the request the guest can never learn of the
++            // connection, so nothing would release the proxy or its
++            // descriptor; close the accepted socket instead of holding
++            // it until teardown.
++            proxies.remove(new_key);
++            warn!("dropping accepted connection {new_id}: guest RX queue is full");
++        }
++        announced
++    }
++
++    #[cfg(unix)]
++    fn take_handoffs(&self, thread_rng: &mut ThreadRng) {
++        let waiting = std::mem::take(&mut HANDOFF.lock().unwrap().0);
++        let mut should_signal = false;
++        for handoff in waiting {
++            let port = handoff.port;
++            let mut proxies = self.proxy_map.write().unwrap();
++            let id = |local_port| (u64::from(port) << 32) | u64::from(local_port);
++            let local_port = draw_reverse_port(thread_rng, |p| proxies.contains_key(&id(p)));
++            let mut proxy = UnixProxy::new_reverse(
++                id(local_port),
++                self.cid,
++                local_port,
++                port,
++                handoff.socket,
++                self.mem.clone(),
++                self.queue.clone(),
++                self.rxq.clone(),
++            );
++            proxy.set_handoff(handoff.first, handoff.guard);
++            should_signal |= Self::announce(&mut proxies, id(local_port), Box::new(proxy));
++        }
++        if should_signal {
++            signal(&self.interrupt, &self.queue, &self.mem);
++        }
++    }
++
+     fn create_listening_ipc_sockets(&self) {
+         for (port, (path, do_listen)) in &self.unix_ipc_port_map {
+             if !do_listen {
+@@ -293,10 +356,15 @@
+         ) {
+             error!("failed to register the rx-available event: {e:?}");
+         }
++        #[cfg(unix)]
++        {
++            HANDOFF.lock().unwrap().1 = self.rx_available_evt.try_clone().ok();
++            self.take_handoffs(&mut thread_rng);
++        }
+         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
+         loop {
+             if self.drain_rxq() {
+-                self.interrupt.signal_used_queue();
++                signal(&self.interrupt, &self.queue, &self.mem);
+             }
+ 
+             match self
+@@ -309,6 +377,8 @@
+                         if ev.data() == RX_AVAILABLE_TOKEN {
+                             let _ = self.rx_available_evt.read();
+                             self.resume_starved_proxies();
++                            #[cfg(unix)]
++                            self.take_handoffs(&mut thread_rng);
+                         } else {
+                             self.process_socket_event(ev, &mut thread_rng);
+                         }
+--- krun-devices/src/virtio/vsock/packet.rs
++++ krun-devices/src/virtio/vsock/packet.rs
+@@ -1,11 +1,14 @@
+ // Copyright 2018 Amazon.com, Inc. or its affiliates. All Rights Reserved.
+ // SPDX-License-Identifier: Apache-2.0
+ //
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ /// VSOCK headers occupy the beginning of a descriptor chain. Payload may be
+ /// inline after the header, in subsequent descriptors, or both. Contiguous
+ /// payloads use guest memory directly; scattered payloads use bounded staging.
++use std::cell::OnceCell;
+ use std::convert::TryInto;
++use std::io::IoSlice;
+ use std::net::{Ipv4Addr, SocketAddrV4};
+ #[cfg(target_os = "macos")]
+ use std::net::{Ipv6Addr, SocketAddrV6};
+@@ -228,6 +231,9 @@
+     owned_buf: Option<Vec<u8>>,
+     control: Option<std::result::Result<super::tsi_wire::ControlRequest, i32>>,
+     rx_regions: Vec<(*mut u8, usize)>,
++    /// The pieces of data that the guest sends, and one copy of them all for who needs that.
++    tx_regions: Vec<(*mut u8, usize)>,
++    gathered: OnceCell<Vec<u8>>,
+     /// Length last written through `set_len`. `finish_rx` trusts it instead
+     /// of re-reading the header, which lives in guest-writable memory a
+     /// racing vCPU could alter between the write and the scatter.
+@@ -312,6 +318,8 @@
+             owned_buf: None,
+             control: None,
+             rx_regions: Vec::new(),
++            tx_regions: Vec::new(),
++            gathered: OnceCell::new(),
+             host_len: None,
+         };
+         let len = pkt.len() as usize;
+@@ -353,12 +361,8 @@
+         if regions.iter().map(|(_, count)| count).sum::<usize>() != len {
+             return Err(VsockError::BufDescTooSmall);
+         }
+-        let mut data = Vec::with_capacity(len);
+-        for (ptr, count) in regions {
+-            data.extend_from_slice(unsafe { slice::from_raw_parts(ptr, count) });
+-        }
+         pkt.buf_size = len;
+-        pkt.owned_buf = Some(data);
++        pkt.tx_regions = regions;
+         pkt.snapshot_control();
+         Ok(pkt)
+     }
+@@ -379,6 +383,8 @@
+             owned_buf: None,
+             control: None,
+             rx_regions: Vec::new(),
++            tx_regions: Vec::new(),
++            gathered: OnceCell::new(),
+             host_len: None,
+         };
+         if !head.has_next() && head.len as usize > VSOCK_PKT_HDR_SIZE {
+@@ -478,6 +484,12 @@
+     pub fn buf(&self) -> Option<&[u8]> {
+         if let Some(ref owned) = self.owned_buf {
+             Some(owned.as_slice())
++        } else if !self.tx_regions.is_empty() {
++            Some(self.gathered.get_or_init(|| {
++                let mut data = Vec::with_capacity(self.buf_size);
++                self.slices().iter().for_each(|s| data.extend_from_slice(s));
++                data
++            }))
+         } else {
+             self.buf.map(|ptr| {
+                 // This is safe since bound checks have already been performed when creating the
+@@ -487,6 +499,46 @@
+         }
+     }
+ 
++    /// The data where it is, without a copy.
++    pub fn slices(&self) -> Vec<IoSlice<'_>> {
++        if self.tx_regions.is_empty() {
++            return self.buf().map(IoSlice::new).into_iter().collect();
++        }
++        let regions = self.tx_regions.iter();
++        regions
++            // SAFETY: the bounds were checked when the packet was made from its descriptors.
++            .map(|&(ptr, len)| IoSlice::new(unsafe { slice::from_raw_parts(ptr, len) }))
++            .collect()
++    }
++
++    /// Takes over the data of the next packet if that only continues the same stream.
++    pub fn absorb(&mut self, next: &VsockPacket) -> bool {
++        let is_data = |p: &Self| {
++            p.op() == defs::uapi::VSOCK_OP_RW
++                && p.type_() == defs::uapi::VSOCK_TYPE_STREAM
++                && p.owned_buf.is_none()
++        };
++        let ends = |p: &Self| (p.src_cid(), p.src_port(), p.dst_cid(), p.dst_port());
++        if !is_data(self) || !is_data(next) || ends(self) != ends(next) {
++            return false;
++        }
++        if let Some(ptr) = self.buf.take() {
++            self.tx_regions.push((ptr, self.buf_size));
++        }
++        self.tx_regions.extend(&next.tx_regions);
++        self.tx_regions.extend(next.buf.map(|ptr| (ptr, next.buf_size)));
++        self.buf_size += next.buf_size;
++        self.owned_hdr = next.owned_hdr; // the newest credit
++        self.set_len(self.buf_size as u32);
++        self.gathered = OnceCell::new();
++        true
++    }
++
++    /// How much data fits.
++    pub fn capacity(&self) -> usize {
++        self.buf_size
++    }
++
+     /// Provides in-place, byte-slice, mutable access to the vsock packet data buffer.
+     ///
+     /// Note: control packets (e.g. connection request or reset) have no data buffer associated.
+@@ -1030,6 +1082,36 @@
+             let pkt = VsockPacket::from_tx_virtq_head(&head(&mem)).unwrap();
+             assert_eq!(pkt.buf().unwrap(), b"123456789");
+         }
++    }
++
++    #[test]
++    fn absorbs_only_what_continues_the_stream() {
++        let layout = [VSOCK_PKT_HDR_SIZE + 2, 3, 4];
++        let memory = |op: u16, port: u32, data: &[u8]| {
++            let mem = memory(&layout, false, data.len() as u32);
++            let mut put = |bytes: &[u8], at: usize| {
++                let at = buffer(0).checked_add(at as u64).unwrap();
++                mem.write_slice(bytes, at).unwrap();
++            };
++            put(&defs::uapi::VSOCK_TYPE_STREAM.to_le_bytes(), HDROFF_TYPE);
++            put(&op.to_le_bytes(), HDROFF_OP);
++            put(&port.to_le_bytes(), HDROFF_SRC_PORT);
++            write_payload(&mem, &layout, data);
++            mem
++        };
++        let packet =
++            |mem: &GuestMemoryMmap| VsockPacket::from_tx_virtq_head(&head(mem)).unwrap();
++        let data = defs::uapi::VSOCK_OP_RW;
++        let (first, second) = (memory(data, 7, b"123456"), memory(data, 7, b"789"));
++        let mut run = packet(&first);
++        assert!(run.absorb(&packet(&second)));
++        for (op, port) in [(data, 8), (defs::uapi::VSOCK_OP_SHUTDOWN, 7)] {
++            let other = memory(op, port, b"no");
++            assert!(!run.absorb(&packet(&other)));
++        }
++        assert_eq!((run.len(), run.buf().unwrap()), (9, &b"123456789"[..]));
++        let sent: Vec<u8> = run.slices().iter().flat_map(|s| s.to_vec()).collect();
++        assert_eq!(sent, b"123456789");
+     }
+ 
+     #[test]
+--- krun-devices/src/virtio/vsock/timesync.rs
++++ krun-devices/src/virtio/vsock/timesync.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::sync::{Arc, Mutex};
+ use std::thread;
+ use std::time;
+@@ -37,7 +39,7 @@
+ 
+     fn send_time(&self, time: u64) {
+         let mut queue = self.queue_mutex.lock().unwrap();
+-        if let Some(head) = queue.pop(&self.mem)
++        if let Some(head) = queue.pop_or_ask(&self.mem)
+             && let Ok(mut pkt) = VsockPacket::from_rx_virtq_head(&head)
+         {
+             pkt.set_op(uapi::VSOCK_OP_RW)
+@@ -53,7 +55,9 @@
+             if let Err(e) = queue.add_used(&self.mem, head.index, pkt.finish_rx().unwrap_or(0)) {
+                 error!("failed to add used elements to the queue: {e:?}");
+             }
+-            self.interrupt.signal_used_queue();
++            if queue.needs_notification(&self.mem).unwrap_or(true) {
++                self.interrupt.signal_used_queue();
++            }
+         }
+     }
+ 
+--- krun-devices/src/virtio/vsock/tsi_dgram/mod.rs
++++ krun-devices/src/virtio/vsock/tsi_dgram/mod.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::collections::HashMap;
+ use std::num::Wrapping;
+ use std::sync::atomic::{AtomicI32, Ordering};
+@@ -135,7 +137,7 @@
+                 }
+             }
+ 
+-            let Some(head) = queue.pop(&self.mem) else {
++            let Some(head) = queue.pop_or_ask(&self.mem) else {
+                 // Out of guest buffers, possibly mid-datagram.
+                 break;
+             };
+--- krun-devices/src/virtio/vsock/tsi_stream/mod.rs
++++ krun-devices/src/virtio/vsock/tsi_stream/mod.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::collections::HashMap;
+ use std::io;
+ use std::num::Wrapping;
+@@ -398,7 +400,7 @@
+         let mut queue = self.queue.lock().unwrap();
+ 
+         while !self.host_read_closed {
+-            let Some(head) = queue.pop(&self.mem) else {
++            let Some(head) = queue.pop_or_ask(&self.mem) else {
+                 self.rx_starved = true;
+                 break;
+             };
+--- krun-devices/src/virtio/vsock/unix_proxy/mod.rs
++++ krun-devices/src/virtio/vsock/unix_proxy/mod.rs
+@@ -1,3 +1,6 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
++use std::any::Any;
+ use std::collections::HashMap;
+ use std::num::Wrapping;
+ use std::path::{Path, PathBuf};
+@@ -65,9 +68,19 @@
+     pub(crate) push_cnt: Wrapping<u32>,
+     pub(crate) rx_cnt: Wrapping<u32>,
+     rx_starved: bool,
++    /// What the guest gets before anything from the host socket.
++    first: Vec<u8>,
++    guard: Option<Box<dyn Any + Send>>,
+ }
+ 
+ impl UnixProxy {
++    #[cfg(unix)]
++    pub(super) fn set_handoff(&mut self, first: Vec<u8>, guard: Box<dyn Any + Send>) {
++        sys::prepare(&self.fd);
++        self.first = first;
++        self.guard = Some(guard);
++    }
++
+     fn has_pending_tx(&self) -> bool {
+         !self.send_queue.is_empty()
+     }
+@@ -81,6 +94,11 @@
+         let receive_open = receive_open && self.peer_shutdown & uapi::VSOCK_FLAGS_SHUTDOWN_RCV == 0;
+         if self.status == ProxyStatus::Connected && receive_open && !self.rx_starved {
+             events |= READ_EVENTS;
++            // There may be nothing to read before the guest has got it. A socket that can be
++            // written to is always an event.
++            if !self.first.is_empty() {
++                events |= WRITE_EVENTS;
++            }
+         }
+         if self.has_pending_tx() {
+             events |= WRITE_EVENTS;
+@@ -137,6 +155,8 @@
+             push_cnt: Wrapping(0),
+             rx_cnt: Wrapping(0),
+             rx_starved: false,
++            first: Vec::new(),
++            guard: None,
+         })
+     }
+ 
+@@ -170,6 +190,8 @@
+             rxq,
+             rx_cnt: Wrapping(0),
+             rx_starved: false,
++            first: Vec::new(),
++            guard: None,
+             tx_cnt: Wrapping(0),
+             #[cfg(unix)]
+             last_tx_cnt_sent: Wrapping(0),
+@@ -217,81 +239,105 @@
+     pub fn recv_pkt(&mut self) -> (bool, bool) {
+         let mut have_used = false;
+         let mut wait_credit = false;
++        // One buffer for a short message, and many at once for a stream of data.
++        let mut most = 1;
+         let mut queue = self.queue.lock().unwrap();
+ 
+         while !self.host_read_closed {
+-            let Some(head) = queue.pop(&self.mem) else {
+-                self.rx_starved = true;
++            let credit = self.peer_avail_credit();
++            if credit == 0 {
++                wait_credit = true;
+                 break;
+-            };
+-            // A head that cannot hold a packet is returned to the guest empty
+-            // instead of being parked at the queue head, where a readable host
+-            // socket would trip the event loop forever.
+-            let mut bad_buffer = false;
+-            let len = match VsockPacket::from_rx_virtq_head(&head) {
+-                Ok(mut pkt) => match sys::recv_to_pkt(self, &mut pkt) {
+-                    Ok(RecvPkt::WaitForCredit) => {
+-                        wait_credit = true;
+-                        0
++            }
++            let mut pkts = Vec::with_capacity(most);
++            let mut room = 0;
++            let mut bad_buffer = None;
++            while pkts.len() < most && room < credit {
++                let Some(head) = queue.pop_or_ask(&self.mem) else {
++                    break;
++                };
++                match VsockPacket::from_rx_virtq_head(&head) {
++                    Ok(pkt) => {
++                        room += pkt.capacity();
++                        pkts.push((head.index, pkt));
+                     }
+-                    Ok(RecvPkt::Read(cnt)) => {
+-                        self.rx_cnt += Wrapping(cnt as u32);
+-                        self.init_data_pkt(&mut pkt);
+-                        pkt.set_len(cnt as u32);
+-                        pkt.finish_rx().unwrap_or(0) as usize
+-                    }
+-                    // The host side stopped writing, but it may still read the
+-                    // guest's reply: send a send-only shutdown, ordered after
+-                    // the data already pushed, instead of a reset.
+-                    Ok(RecvPkt::Close) => {
+-                        self.host_read_closed = true;
+-                        self.init_data_pkt(&mut pkt);
+-                        pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
+-                            .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
+-                            .set_len(0);
+-                        pkt.finish_rx().unwrap_or(0) as usize
+-                    }
+-                    Ok(RecvPkt::Error) => 0,
+                     Err(e) => {
+-                        debug!("recv_pkt: socket error: {e}");
+-                        self.status = ProxyStatus::Closed;
+-                        0
++                        debug!("recv_pkt: RX queue error: {e:?}");
++                        bad_buffer = Some(head.index);
++                        break;
+                     }
+-                    Ok(RecvPkt::BadBuffer) => {
+-                        bad_buffer = true;
+-                        0
++                }
++            }
++            if pkts.is_empty() {
++                // A head that cannot hold a packet is returned to the guest empty
++                // instead of being parked at the queue head, where a readable host
++                // socket would trip the event loop forever.
++                if let Some(index) = bad_buffer {
++                    have_used = true;
++                    if let Err(e) = queue.add_used(&self.mem, index, 0) {
++                        error!("failed to add used elements to the queue: {e:?}");
+                     }
+-                },
+-                Err(e) => {
+-                    debug!("recv_pkt: RX queue error: {e:?}");
+-                    bad_buffer = true;
+-                    0
++                    continue;
+                 }
+-            };
++                self.rx_starved = true;
++                break;
++            }
+ 
+-            if bad_buffer {
+-                wait_credit = true;
+-                have_used = true;
+-                if let Err(e) = queue.add_used(&self.mem, head.index, 0) {
+-                    error!("failed to add used elements to the queue: {e:?}");
++            let was_first = !self.first.is_empty();
++            let received = match take_first(&mut self.first, &mut pkts[0].1) {
++                Some(first) => Ok(first),
++                None => sys::recv_to_pkts(self, &mut pkts, room.min(credit)),
++            };
++            let mut used = 0;
++            let mut more = false;
++            match received {
++                Ok(RecvPkt::Read(mut left)) => {
++                    self.rx_cnt += Wrapping(left as u32);
++                    more = was_first || (left == room && most < MOST_BUFFERS);
++                    most = (most * 8).min(MOST_BUFFERS);
++                    for (_, pkt) in &mut pkts {
++                        let len = left.min(pkt.capacity());
++                        if len == 0 {
++                            break;
++                        }
++                        self.init_data_pkt(pkt);
++                        pkt.set_len(len as u32);
++                        left -= len;
++                        used += 1;
++                    }
+                 }
+-                continue;
++                // The host side stopped writing, but it may still read the
++                // guest's reply: send a send-only shutdown, ordered after
++                // the data already pushed, instead of a reset.
++                Ok(RecvPkt::Close) => {
++                    self.host_read_closed = true;
++                    let pkt = &mut pkts[0].1;
++                    self.init_data_pkt(pkt);
++                    pkt.set_op(uapi::VSOCK_OP_SHUTDOWN)
++                        .set_flags(uapi::VSOCK_FLAGS_SHUTDOWN_SEND)
++                        .set_len(0);
++                    used = 1;
++                }
++                Ok(_) => {}
++                Err(e) => {
++                    debug!("recv_pkt: socket error: {e}");
++                    self.status = ProxyStatus::Closed;
++                }
+             }
+-
+-            if len == 0 {
++            for _ in used..pkts.len() + usize::from(bad_buffer.is_some()) {
+                 queue.undo_pop();
+-                break;
+-            } else {
++            }
++            for (index, pkt) in pkts.into_iter().take(used) {
+                 have_used = true;
+-                self.push_cnt += Wrapping(len as u32);
+-                debug!(
+-                    "recv_pkt: pushing packet with {} bytes, push_cnt={}",
+-                    len, self.push_cnt
+-                );
+-                if let Err(e) = queue.add_used(&self.mem, head.index, len as u32) {
++                let len = pkt.finish_rx().unwrap_or(0);
++                self.push_cnt += Wrapping(len);
++                if let Err(e) = queue.add_used(&self.mem, index, len) {
+                     error!("failed to add used elements to the queue: {e:?}");
+                 }
+             }
++            if !more {
++                break;
++            }
+         }
+ 
+         debug!("recv_pkt: have_used={have_used}");
+@@ -315,6 +361,14 @@
+     }
+ }
+ 
++fn take_first(first: &mut Vec<u8>, pkt: &mut VsockPacket) -> Option<RecvPkt> {
++    let buf = pkt.buf_mut().filter(|_| !first.is_empty())?;
++    let len = first.len().min(buf.len());
++    buf[..len].copy_from_slice(&first[..len]);
++    first.drain(..len);
++    Some(RecvPkt::Read(len))
++}
++
+ impl Proxy for UnixProxy {
+     fn id(&self) -> u64 {
+         self.id
+@@ -447,6 +501,9 @@
+         sys::as_raw_fd(self)
+     }
+ }
++
++/// 256 KB with the buffers of 4 KB that Linux uses.
++const MOST_BUFFERS: usize = 64;
+ 
+ pub struct UnixAcceptorProxy {
+     id: u64,
+--- krun-devices/src/virtio/vsock/unix_proxy/unix.rs
++++ krun-devices/src/virtio/vsock/unix_proxy/unix.rs
+@@ -1,4 +1,7 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::fs;
++use std::io::{IoSlice, IoSliceMut};
+ use std::num::Wrapping;
+ use std::os::fd::{FromRawFd, OwnedFd};
+ use std::os::unix::fs::{FileTypeExt, MetadataExt};
+@@ -8,8 +11,9 @@
+ use nix::errno::Errno;
+ use nix::fcntl::{FcntlArg, OFlag, fcntl};
+ use nix::sys::socket::{
++    self,
+     AddressFamily, Backlog, MsgFlags, Shutdown, SockFlag, SockType, UnixAddr, accept, bind,
+-    connect, listen, recv, send, shutdown, socket,
++    connect, getsockopt, listen, recvmsg, setsockopt, shutdown, socket, sockopt,
+ };
+ 
+ use super::super::defs;
+@@ -45,12 +49,21 @@
+         Err(e) => error!("couldn't obtain fd flags id={id}, err={e}"),
+     };
+ 
+-    #[cfg(target_os = "macos")]
+-    set_nosigpipe(&fd);
+-
++    prepare(&fd);
+     Ok(fd)
+ }
+ 
++/// Settings for every socket that the guest's data goes through.
++pub(super) fn prepare(fd: &OwnedFd) {
++    #[cfg(target_os = "macos")]
++    set_nosigpipe(fd);
++    // Unix sockets have room for 8 KB on macOS: a thread switch for each eighth of a packet.
++    if matches!(getsockopt(fd, sockopt::SndBuf), Ok(size) if size < 1 << 16) {
++        let _ = setsockopt(fd, sockopt::SndBuf, &(1 << 20));
++        let _ = setsockopt(fd, sockopt::RcvBuf, &(1 << 20));
++    }
++}
++
+ #[cfg(target_os = "macos")]
+ fn set_nosigpipe(fd: &OwnedFd) {
+     // nix doesn't provide an abstraction for SO_NOSIGPIPE, fall back to libc.
+@@ -87,7 +100,8 @@
+     };
+ }
+ 
+-fn send_host(fd: RawFd, buf: &[u8]) -> Result<usize, Errno> {
++/// Sends what the socket has room for, says how much that was, and leaves the rest in `data`.
++fn send_host(fd: RawFd, data: &mut &mut [IoSlice<'_>]) -> Result<usize, Errno> {
+     #[cfg(target_os = "macos")]
+     let flags = MsgFlags::empty();
+ 
+@@ -95,9 +109,12 @@
+     let flags = MsgFlags::MSG_NOSIGNAL;
+ 
+     let mut sent = 0;
+-    while sent < buf.len() {
+-        match send(fd, &buf[sent..], flags) {
+-            Ok(n) => sent += n,
++    while !data.is_empty() {
++        match socket::sendmsg::<()>(fd, data, &[], flags, None) {
++            Ok(n) => {
++                sent += n;
++                IoSlice::advance_slices(data, n);
++            }
+             Err(Errno::EINTR) => continue,
+             Err(Errno::EAGAIN) => break,
+             Err(e) => return Err(e),
+@@ -137,7 +154,10 @@
+     while !proxy.send_queue.is_empty() {
+         let chunk = proxy.send_queue.front(defs::CONN_TX_BUF_SIZE);
+         let len = chunk.len();
+-        match send_host(proxy.fd.as_raw_fd(), chunk) {
++        match send_host(
++            proxy.fd.as_raw_fd(),
++            &mut &mut [IoSlice::new(chunk)][..],
++        ) {
+             Ok(0) => break,
+             Ok(sent) => {
+                 proxy.send_queue.consume(sent);
+@@ -166,46 +186,25 @@
+     update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), proxy.event_interest()));
+ }
+ 
+-pub(crate) fn recv_to_pkt(
++/// Fills the packets in order with at most `limit` bytes.
++pub(crate) fn recv_to_pkts(
+     proxy: &super::UnixProxy,
+-    pkt: &mut VsockPacket,
++    pkts: &mut [(u16, VsockPacket)],
++    mut limit: usize,
+ ) -> std::io::Result<RecvPkt> {
+-    if let Some(buf) = pkt.buf_mut() {
+-        let peer_credit = proxy.peer_avail_credit();
+-        let max_len = std::cmp::min(buf.len(), peer_credit);
+-
+-        debug!(
+-            "recv_to_pkt: peer_avail_credit={}, buf.len={}, max_len={}",
+-            proxy.peer_avail_credit(),
+-            buf.len(),
+-            max_len
+-        );
+-
+-        if max_len == 0 {
+-            return Ok(RecvPkt::WaitForCredit);
+-        }
+-
+-        match recv(
+-            proxy.fd.as_raw_fd(),
+-            &mut buf[..max_len],
+-            MsgFlags::MSG_DONTWAIT,
+-        ) {
+-            Ok(cnt) => {
+-                debug!("recv cnt={cnt}");
+-                if cnt > 0 {
+-                    debug!("recv rx_cnt={}", proxy.rx_cnt);
+-                    Ok(RecvPkt::Read(cnt))
+-                } else {
+-                    Ok(RecvPkt::Close)
+-                }
+-            }
+-            Err(Errno::EAGAIN | Errno::EINTR) => Ok(RecvPkt::Error),
+-            Err(e) => Err(e.into()),
+-        }
+-    } else {
+-        debug!("recv_pkt: pkt without buf");
+-        Ok(RecvPkt::BadBuffer)
++    let mut room = Vec::with_capacity(pkts.len());
++    for buf in pkts.iter_mut().filter_map(|(_, pkt)| pkt.buf_mut()) {
++        let len = buf.len().min(limit);
++        limit -= len;
++        room.push(IoSliceMut::new(&mut buf[..len]));
+     }
++    let flags = MsgFlags::MSG_DONTWAIT;
++    match recvmsg::<()>(proxy.fd.as_raw_fd(), &mut room, None, flags).map(|msg| msg.bytes) {
++        Ok(0) => Ok(RecvPkt::Close),
++        Ok(cnt) => Ok(RecvPkt::Read(cnt)),
++        Err(Errno::EAGAIN | Errno::EINTR) => Ok(RecvPkt::Error),
++        Err(e) => Err(e.into()),
++    }
+ }
+ 
+ pub(crate) fn do_connect(proxy: &mut super::UnixProxy) -> ProxyUpdate {
+@@ -273,17 +272,13 @@
+     if proxy.peer_shutdown == SHUTDOWN_MASK {
+         return ProxyUpdate::default();
+     }
+-    let Some(data) = pkt.buf() else {
+-        debug!("sendmsg: pkt without buf");
+-        return ProxyUpdate::default();
+-    };
+-    send_data(proxy, data)
++    send_data(proxy, &mut pkt.slices())
+ }
+ 
+-fn send_data(proxy: &mut super::UnixProxy, data: &[u8]) -> ProxyUpdate {
++fn send_data(proxy: &mut super::UnixProxy, mut data: &mut [IoSlice]) -> ProxyUpdate {
+     let queue_was_empty = proxy.send_queue.is_empty();
+     let sent = if queue_was_empty {
+-        match send_host(proxy.fd.as_raw_fd(), data) {
++        match send_host(proxy.fd.as_raw_fd(), &mut data) {
+             Ok(sent) => sent,
+             Err(e) => return close_after_send_error(proxy, e),
+         }
+@@ -293,8 +288,8 @@
+     proxy.tx_cnt += Wrapping(sent as u32);
+ 
+     let mut update = ProxyUpdate::default();
+-    if sent < data.len() {
+-        if let Err(error) = proxy.send_queue.push(&data[sent..]) {
++    if !data.is_empty() {
++        if let Err(error) = data.iter().try_for_each(|s| proxy.send_queue.push(s)) {
+             warn!(
+                 "unix proxy send queue refused data: id={}, err={error:?}",
+                 proxy.id
+@@ -343,7 +338,7 @@
+     switch_to_connected(proxy);
+ 
+     ProxyUpdate {
+-        polling: Some((proxy.id, proxy.fd.as_raw_fd(), EventSet::IN)),
++        polling: Some((proxy.id, proxy.fd.as_raw_fd(), proxy.event_interest())),
+         ..Default::default()
+     }
+ }
+@@ -403,7 +398,8 @@
+         return update;
+     }
+ 
+-    if evset.intersects(EventSet::IN | EventSet::HANG_UP) {
++    let first = !proxy.first.is_empty();
++    if evset.intersects(EventSet::IN | EventSet::HANG_UP) || first {
+         debug!("process_event: IN");
+         if proxy.event_interest().contains(EventSet::IN) {
+             let (signal_queue, wait_credit) = proxy.recv_pkt();
+@@ -436,6 +432,7 @@
+             if proxy.host_read_closed
+                 || proxy.status == ProxyStatus::WaitingCreditUpdate
+                 || proxy.rx_starved
++                || first
+             {
+                 debug!("process_event: disabling read polling");
+                 update.polling = Some((proxy.id, proxy.fd.as_raw_fd(), proxy.event_interest()));
+@@ -497,7 +494,7 @@
+     };
+     listen(
+         &proxy.fd,
+-        Backlog::new(5)
++        Backlog::new(128)
+             .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?,
+     )
+     .map_err(|e| ProxyError::CreatingSocket(std::io::Error::from_raw_os_error(e as i32)))?;
+@@ -573,8 +570,7 @@
+                 let new_fd = unsafe { OwnedFd::from_raw_fd(accept_fd) };
+                 // The guest can keep writing after the host side stops, and the
+                 // host side may be gone by then: report EPIPE, don't raise SIGPIPE.
+-                #[cfg(target_os = "macos")]
+-                set_nosigpipe(&new_fd);
++                prepare(&new_fd);
+                 update.new_proxy = Some((
+                     proxy.peer_port,
+                     new_fd,
+@@ -595,7 +591,7 @@
+ 
+ #[cfg(test)]
+ mod tests {
+-    use std::io::Write;
++    use std::io::{Read, Write};
+     use std::os::unix::net::{UnixListener, UnixStream};
+     use std::sync::atomic::{AtomicUsize, Ordering};
+     use std::sync::mpsc;
+@@ -636,7 +632,7 @@
+         let (socket, _peer) = UnixStream::pair().unwrap();
+         socket.set_nonblocking(true).unwrap();
+         setsockopt(&socket, sockopt::SndBuf, &4096).unwrap();
+-        while send_host(socket.as_raw_fd(), &[0; 4096]).unwrap() > 0 {}
++        while send_host(socket.as_raw_fd(), &mut &mut [IoSlice::new(&[0; 4096])][..]).unwrap() > 0 {}
+ 
+         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+         let ring = VirtQueue::new(GuestAddress(0), &mem, 2);
+@@ -653,11 +649,11 @@
+         proxy.status = ProxyStatus::Connected;
+         proxy.peer_buf_alloc = 256;
+ 
+-        let update = send_data(&mut proxy, &[0; 64]);
++        let update = send_data(&mut proxy, &mut [IoSlice::new(&[0; 64])]);
+         assert!(update.polling.unwrap().2.contains(EventSet::OUT));
+         assert_eq!(budget.load(Ordering::Relaxed), 24);
+ 
+-        let update = send_data(&mut proxy, &[0; 32]);
++        let update = send_data(&mut proxy, &mut [IoSlice::new(&[0; 32])]);
+         assert!(matches!(update.remove_proxy, ProxyRemoval::Immediate));
+         assert!(update.signal_queue);
+         assert_eq!(proxy.status(), ProxyStatus::Closed);
+@@ -666,6 +662,78 @@
+             rxq.lock().unwrap().pop(),
+             Some(MuxerRx::Reset { .. })
+         ));
++    }
++
++    fn connected(socket: UnixStream, mem: &GuestMemoryMmap, ring: &VirtQueue) -> UnixProxy {
++        let queue = Arc::new(Mutex::new(ring.create_queue()));
++        let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
++        let mut proxy =
++            UnixProxy::new_reverse(1, 3, 620, 1024, socket.into(), mem.clone(), queue, rxq);
++        proxy.status = ProxyStatus::Connected;
++        proxy.peer_buf_alloc = 1 << 20;
++        proxy
++    }
++
++    #[test]
++    fn a_send_cut_short_loses_and_repeats_nothing() {
++        let (socket, mut peer) = UnixStream::pair().unwrap();
++        socket.set_nonblocking(true).unwrap();
++        peer.set_nonblocking(true).unwrap();
++        setsockopt(&socket, sockopt::SndBuf, &4096).unwrap();
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
++        let ring = VirtQueue::new(GuestAddress(0), &mem, 2);
++        let mut proxy = connected(socket, &mem, &ring);
++
++        let data: Vec<u8> = (0..100_000u32).map(|i| (i / 7) as u8).collect();
++        // Pieces of odd sizes, so the cut falls inside one.
++        let mut pieces: Vec<_> = data.chunks(3001).map(IoSlice::new).collect();
++        send_data(&mut proxy, &mut pieces);
++        let at_once = proxy.tx_cnt.0 as usize;
++        assert!(at_once > 0 && at_once < data.len(), "{at_once}");
++
++        let mut received = Vec::new();
++        while received.len() < data.len() {
++            let _ = peer.read_to_end(&mut received); // until it would block
++            proxy.process_event(EventSet::OUT);
++        }
++        assert!(received == data);
++        assert_eq!(proxy.tx_cnt.0 as usize, data.len());
++    }
++
++    #[test]
++    fn one_receive_fills_many_buffers_in_order() {
++        let (socket, mut peer) = UnixStream::pair().unwrap();
++        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
++        let ring = VirtQueue::new(GuestAddress(0), &mem, 16);
++        let at = |i: u16| 0x10000 + 0x100 * u64::from(i);
++        for i in 0..16 {
++            let len = VSOCK_PKT_HDR_SIZE as u32 + 32;
++            ring.dtable[usize::from(i)].set(at(i), len, VIRTQ_DESC_F_WRITE, 0);
++            ring.avail.ring[usize::from(i)].set(i);
++        }
++        ring.avail.idx.set(16);
++        let mut proxy = connected(socket, &mem, &ring);
++
++        let mut message: Vec<u8> = (0..200).collect();
++        peer.write_all(&message).unwrap();
++        proxy.process_event(EventSet::IN);
++        assert_eq!(ring.used.idx.get(), 7); // 6 full ones and 8 bytes
++        peer.write_all(b"next").unwrap();
++        proxy.process_event(EventSet::IN);
++        assert_eq!(ring.used.idx.get(), 8); // those left over the first time are used now
++        message.extend(b"next");
++
++        let mut received = Vec::new();
++        for i in 0..8 {
++            let used = ring.used.ring[usize::from(i)].get();
++            assert_eq!(used.id, u32::from(i));
++            let mut data = vec![0; used.len as usize - VSOCK_PKT_HDR_SIZE];
++            let start = GuestAddress(at(i) + VSOCK_PKT_HDR_SIZE as u64);
++            mem.read_slice(&mut data, start).unwrap();
++            received.extend(data);
++        }
++        assert_eq!(received, message);
++        assert_eq!(proxy.rx_cnt.0 as usize, message.len()); // what the guest's credit is about
+     }
+ 
+     #[test]
+--- krun-devices/src/virtio/vsock/unix_proxy/windows.rs
++++ krun-devices/src/virtio/vsock/unix_proxy/windows.rs
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::io;
+ use std::num::Wrapping;
+ use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
+@@ -58,6 +60,15 @@
+     proxy.status = ProxyStatus::Connected;
+     // Windows lacks `MSG_DONTWAIT`, so the socket must remain non-blocking
+     // to prevent freezing the event loop thread during `recv_pkt` iterations.
++}
++
++/// Fills only the first packet.
++pub(crate) fn recv_to_pkts(
++    proxy: &super::UnixProxy,
++    pkts: &mut [(u16, VsockPacket)],
++    _limit: usize,
++) -> std::io::Result<RecvPkt> {
++    recv_to_pkt(proxy, &mut pkts[0].1)
+ }
+ 
+ pub(crate) fn recv_to_pkt(

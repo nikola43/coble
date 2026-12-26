@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/agent", "crates/coble"]
+exclude = ["vendor", "app"]
+# The agent is Linux-only; `make` cross-builds it first and the host binary embeds it.
+default-members = ["crates/coble"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# libkrun with a faster macOS file server and exact memory accounting, see patches/.
+[patch.crates-io]
+krun-devices = { path = "vendor/krun-devices" }
+libkrun = { path = "vendor/libkrun" }

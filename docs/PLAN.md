@@ -1,0 +1,258 @@
+# Coble: plan review and new plan
+
+Coble runs Linux containers on a Mac in one small Rust process that disappears when idle.
+This document reviews the original "Orbitd" roadmap and replaces it. Phases 0 to 5 of the new plan
+are built and tested. Phase 6, the release, is open: it needs a Developer ID and a second Mac.
+
+Evidence labels: **[tested]** ran on the development Mac (M1 Pro, 16 GB, macOS 27.0.1);
+**[source]** read in the project's source or Apple's SDK headers; **[theirs]** a vendor's or
+author's own figure, not reproduced here.
+
+## 1. Review of the original plan
+
+### Keep
+
+- Let `dockerd` and `containerd` run containers. Compose and every Docker tool then work on day one.
+- A static Rust agent as the guest's first process.
+- An engine that works without the UI.
+- A public benchmark script, and plain wording about the shared-kernel security boundary.
+
+### Change
+
+| # | Original | Problem | Now |
+|---|---|---|---|
+| 1 | "Rust-first" is the wedge | Taken. [Kiri](https://github.com/libracoder/kiri) (18.8k stars), [ArcBox](https://github.com/arcboxlabs/arcbox) and [berth](https://github.com/adrianodias8/berth) are open-source Rust alternatives, and Apple ships [`container`](https://github.com/apple/container/releases) | Compete on measured idle cost, start time and file speed |
+| 2 | `orbctl`, "Orbitd", `*.orb-clone.local` | `orbctl` is OrbStack's own command, so the two would overwrite each other, and the names lean on its brand | `coble`, with its own look |
+| 3 | Swift host on Virtualization.framework | Two languages, and its memory balloon only does manual resizes **[source]**. Freed memory stays with the VM; berth lists this as a limit | [libkrun 2.0](https://github.com/libkrun/libkrun), a Rust VMM crate on Hypervisor.framework |
+| 4 | smoltcp or tun networking | A TCP stack to write and debug | Apple's vmnet, which works without root on macOS 26+ given one entitlement **[tested]** |
+| 5 | "VirtioFS avoids bottlenecks" | Apple's VirtioFS *is* the bottleneck: 20,000 small files take 7.5 s against about 2.3 s on OrbStack **[theirs: berth]** | virtio-fs requests served on the CPU thread that made them, with no wake-up |
+| 6 | gRPC (tonic) | A schema, a code generator and an HTTP/2 stack for four messages | A few vsock ports and one-line requests |
+| 7 | Cold boot under 5 s | OrbStack takes 1.7 s on an M4 **[theirs: [ComputingForGeeks](https://computingforgeeks.com/docker-desktop-vs-orbstack-vs-colima/)]** | Under 1 s |
+| 8 | Benchmarks in weeks 9–10 | "Faster" cannot be added at the end | The benchmark script comes first and gates every phase |
+| 9 | Linux and Windows hosts | Three products | macOS 26+ on Apple silicon only |
+| 10 | SwiftUI, GPUI or egui | | Tauri, as a separate app. The engine never depends on it, and its web view exists only while the window is open |
+
+### Missing from the original
+
+- **Idle behaviour.** Most of a laptop's day is idle. The best idle cost is no process at all.
+- **Returning memory and disk space** to macOS after a big build.
+- **File-change events.** Without them, hot reload in containers silently stops working.
+- **Clock correction** after the Mac sleeps.
+- **The Docker socket is root on every shared folder.** It must be private to the user.
+- **`host.docker.internal`**, which many Compose files depend on.
+
+### Not done, on purpose
+
+OrbStack's [terms](https://docs.orbstack.dev/legal/terms) (section 2c) forbid reverse engineering,
+decompiling and disassembly. Coble is built from public APIs and open-source code. OrbStack is only
+measured from outside, through its normal commands.
+
+## 2. Architecture
+
+```
+ docker CLI ──► ~/.coble/docker.sock      held by launchd: nothing runs until something connects
+                       │
+ ┌─────────────────────▼──── coble (one process) ────────────────────┐
+ │ socket and port forwarding · vmnet · libkrun VMM · virtio-fs       │
+ └──────┬──────────────┬──────────────┬──────────────┬────────────────┘
+      vsock        virtio-net     virtio-fs      virtio-blk
+ ┌──────▼──────────────▼──────────────▼──────────────▼────────────────┐
+ │ Linux 7.3 · coble-agent (first process) · containerd · dockerd      │
+ └─────────────────────────────────────────────────────────────────────┘
+```
+
+When there has been no container and no client for 60 seconds, the guest powers off and the process
+exits. The next `docker` command starts it again.
+
+| Layer | Choice | Why |
+|---|---|---|
+| VMM | `libkrun` 2.0 crate | Rust, Apache-2.0, returns freed guest memory to macOS **[source]** |
+| Kernel | libkrun's Linux 7.3 tree with [our patch](../guest/kernel.patch). Common features built in, rare ones as modules | Carries the driver half of the fast virtio-fs path, and x86 memory order for amd64 programs |
+| Guest root | Alpine packages in a read-only EROFS image | Small; a restart always gives a clean system |
+| Agent | Rust, static, 0.6 MB, embedded in the host binary | Host and guest can never be different versions |
+| Engine | dockerd 29 with nftables | Full compatibility, no iptables |
+| amd64 programs | [FEX](https://github.com/FEX-Emu/FEX) with [our patch](../guest/fex.patch), QEMU as a fallback | Apple's Rosetta only works inside Virtualization.framework |
+| Network | vmnet with segmentation offload | No root, no userspace TCP |
+| Start on demand | launchd socket activation | Built into macOS; replaces a supervisor process |
+| UI | Tauri 2, plain HTML/JS | No bundler and no framework to load |
+
+### What this costs
+
+- **No Rosetta.** FEX does its job here. It needed more than ten fixes before Go, .NET, MySQL 5.7 and
+  Chrome ran. It is not slower than OrbStack in any of the three tests with amd64 programs.
+- **libkrun 2.0 is new**, and its fast virtio-fs path is marked experimental. Two of its crates are
+  changed and kept in `vendor/`; `make patches` writes the changes out for a move to a newer release.
+- **macOS 15 and older** are out: vmnet needs root there. (The next version was called 26.)
+- **No BTF and kprobes** in the kernel, to keep it small. `bpftrace`, Cilium and Tetragon need them.
+
+## 3. Phases
+
+Each phase ends when its measurements pass, not on a date.
+
+| Phase | Delivers | Done when | State |
+|---|---|---|---|
+| 0. Baseline | `bench/`, run against OrbStack on the same Mac | Repeat runs agree | done |
+| 1. Engine | VM, agent, dockerd, Docker socket | Stopped to `docker version` in under 1 s | done, about 0.5 s |
+| 2. Everyday use | Networking, published ports, sleep and wake | Compose stack works; idle is 0 MB | done |
+| 3. Files | Bind mounts, change events, disk space returned | 20,000-file test within 10 % of OrbStack, or better | done |
+| 4. App | Tauri tray and window | Closing the window frees its memory | done |
+| 5. Parity | `*.coble.local`, `host.docker.internal`, Linux machines, Kubernetes, amd64 | Each works without root | done |
+| 6. Release | Developer ID signing, notarization, Homebrew, updates | Clean install on a second Mac | open |
+
+After that, in this order: send the libkrun, kernel and FEX changes upstream (every fix that lands
+there is one less to carry), BTF for the eBPF tools, USB devices in containers.
+
+## 4. Risks
+
+| Risk | Response |
+|---|---|
+| Data loss in the disk image | Only a blank disk is formatted, and flushes reach the drive. One engine locks the disk: two of them destroyed a test disk before that. An error stops Linux at once, and the next start repairs the file system. Tested by killing the engine during heavy writes, with a full check of the disk each time (`test/crash.sh`) |
+| libkrun bugs | Pin the version, keep our use small, send fixes upstream |
+| A subnet clash with a VPN | The subnet is a setting, and the error message says so |
+| Licences | GPL-2.0 for the kernel, LGPL for the libraries in FEX: publish the exact source tags, configuration and patches with each release |
+| A rival is already faster at something | Say so in the README, with numbers |
+
+## 5. What made it fast
+
+All **[tested]** on the development Mac.
+
+| What was found | What it does now | Effect |
+|---|---|---|
+| Every file request woke another thread on the Mac | The request is served on the processor thread that made it | Open, read and close of a file on the Mac: 9 µs, OrbStack 21 µs |
+| macOS charges a page of guest memory twice once the Mac has touched it too | Guest memory is purgeable, which is charged once | After file work Activity Monitor shows what is used, not up to twice as much |
+| Free memory went back to macOS in blocks of 2 MB. After work with many files, 150 MB of it lay between pages in use | Blocks of 512 KB, which costs 11 ms at the start | A minute after such work: 510 MB instead of 660 |
+| macOS's allocator keeps large buffers that the engine has freed | Its cache is off for the engine (`MallocLargeCache=0`) | 35 MB less after file work, no test slower |
+| Each process switch in Linux read and wrote a register that only the hypervisor may touch | It is written only when the two processes need different values | 2.4 µs less per switch |
+| Linux wakes a waiting process on another, sleeping processor. In a VM that is a trip through macOS | If the waker is about to sleep itself, it leaves its own processor to the other | PostgreSQL with one client: 48,000 instead of 17,000 queries per second |
+| With ten busy processors two of them run on the Mac's slow cores, and hold everybody up when they own a lock | Woken processes stay on as many processors as there are fast cores. New ones and load balancing use all | PostgreSQL with 32 clients: up to twice as many queries |
+| An M1 core only predicts the way back out of about 49 nested calls, and Linux goes deeper | Kernel built with `-O3` and tail calls | Wrong predictions after a call: from 12.4 % of the samples to 1.7 % |
+| Accounting that no command of Docker shows | Off (`psi`, kernel memory per container, some statistics) | 3 to 10 % on small requests |
+| The kernel offered its clock in a form that musl before 1.2.6 cannot find: Alpine up to 3.23, most static Rust programs | It offers the older form too | Reading the clock takes such a program 20 ns instead of 200. Redis with one client: 6 % more requests |
+| FEX translated every branch it could see before a program ran | It stops looking after 100 instructions | Node for amd64 starts in half the time |
+
+Tried and dropped, because it gained nothing: Clang with link-time optimisation, a kernel built with
+recorded profiles, 16 KB pages, giving programs memory in pieces of 16 or 64 KB, adding memory while
+running, polling while idle, fewer virtual processors, OrbStack's boot arguments.
+
+**A trade-off:** the kernel does not use pointer authentication, and neither does OrbStack's. Changing
+the keys takes 32 ns at every system call, a fifth of the small ones; without it Redis answers 5 to
+8 % more requests. In return the kernel lies at another address at every start (KASLR), which costs
+up to 2 %. Before that it always lay at the same one. With check values on the stack as well
+(`STACKPROTECTOR_STRONG`) the gain would be gone.
+
+## 6. Results
+
+`bench/compare.py`, on the night of 23 December 2026: M1 Pro (8 fast and 2 slow cores), 16 GB, macOS
+27.0.1, mains power. Coble with Docker 29.10.2, OrbStack 2.2.5 with Docker 29.8.2, both with 10
+processors and a ceiling of 8 GB. Coble was told not to power off between the tests. The engines take
+turns within each round, and the file tests count in steps of 10 ms. Medians of 5 rounds, 15 for the
+Python loops, 3 for memory and everything with Kubernetes.
+
+| | Coble | OrbStack | |
+|---|---:|---:|---|
+| run --rm alpine true, ms | 137 | 307 | **2.2×** |
+| the same with a published port, ms | 140 | 337 | **2.4×** |
+| exec true, ms | 42 | 59 | **1.4×** |
+| rm -f a running container, ms | 74 | 172 | **2.3×** |
+| compose up --wait: web, cache, database, ms | 2,351 | 3,729 | **1.6×** |
+| compose down -v, ms | 280 | 642 | **2.3×** |
+| a folder of the Mac: extract_20k, ms | 2,420 | 3,320 | **1.4×** |
+| a folder of the Mac: stat_20k, ms | 60 | 180 | **3.0×** |
+| a folder of the Mac: stat_20k_again, ms | 50 | 60 | same |
+| a folder of the Mac: read_20k, ms | 1,070 | 1,770 | **1.7×** |
+| a folder of the Mac: copy_20k, ms | 2,120 | 3,300 | **1.6×** |
+| a folder of the Mac: delete_40k, ms | 2,670 | 3,190 | **1.2×** |
+| a folder of the Mac: write_1g, ms | 570 | 660 | **1.2×** |
+| a folder of the Mac: read_1g_cached, ms | 200 | 510 | **2.5×** |
+| a volume: extract_20k, ms | 260 | 430 | **1.7×** |
+| a volume: stat_20k, ms | 10 | 20 | same |
+| a volume: stat_20k_again, ms | 10 | 10 | same |
+| a volume: read_20k, ms | 840 | 840 | same |
+| a volume: copy_20k, ms | 160 | 290 | **1.8×** |
+| a volume: delete_40k, ms | 120 | 390 | **3.2×** |
+| a volume: write_1g, ms | 790 | 1,650 | **2.1×** |
+| a volume: read_1g_cached, ms | 120 | 190 | **1.6×** |
+| Python loop, arm64, ms | 703 | 686 | same |
+| Python loop, amd64, ms | 1,194 | 1,537 | **1.3×** |
+| start Node for amd64, ms | 477 | 855 | **1.8×** |
+| 200 tiny programs for amd64, ms | 902 | 911 | same |
+| PostgreSQL, clients: 1, queries/s | 48,251 | 55,495 | OrbStack 1.2× |
+| PostgreSQL, clients: 16, queries/s | 215,967 | 176,279 | **1.2×** |
+| PostgreSQL, clients: 64, queries/s | 232,424 | 225,193 | same |
+| Redis, clients: 1, requests/s | 147,541 | 168,539 | OrbStack 1.1× |
+| Redis, clients: 50, requests/s | 341,981 | 267,775 | **1.3×** |
+| download from a container, GB/s | 4.36 | 4.02 | **1.1×** |
+| a small HTTP request, ms | 0.18 | 0.18 | same |
+| memory with one nginx after 120 s, MB (OrbStack with Kubernetes, see below) | 545 | 3,569 | |
+| CPU over the last minute of it, % (OrbStack with Kubernetes) | 1.2 | 18.8 | |
+| Kubernetes on in both: run --rm alpine true, ms | 148 | 289 | **1.9×** |
+| Kubernetes on in both: the same with a published port, ms | 143 | 313 | **2.2×** |
+| Kubernetes on in both: exec true, ms | 43 | 68 | **1.6×** |
+| Kubernetes on in both: rm -f a running container, ms | 74 | 164 | **2.2×** |
+| Kubernetes on in both: compose up --wait: web, cache, database, ms | 2,358 | 3,731 | **1.6×** |
+| Kubernetes on in both: compose down -v, ms | 256 | 679 | **2.6×** |
+| Kubernetes on in both: memory with one nginx after 120 s, MB | 1,301 | 3,591 | **2.8×** |
+| Kubernetes on in both: CPU over the last minute of it, % | 25.9 | 19.9 | OrbStack 1.3× |
+
+- **Memory and processor at rest.** This OrbStack is in daily use with Kubernetes on, so it was neither
+  changed nor restarted. Instead, Coble was measured a second time with its own cluster on. Those rows
+  compare like with like, with one exception: OrbStack had been running for 20 hours, among other
+  things for building Coble's kernel, and Coble for one hour. That may count against OrbStack's memory.
+- **Where OrbStack is ahead:** PostgreSQL and Redis with one client, about 15 %, spread over many
+  places in the kernel. With Kubernetes on, its processor use at rest: 20 % of one core against 26 %.
+  Of Coble's 26 %, 10 are k3s, 7 to 9 are Docker answering the kubelet's questions four times a second,
+  and the rest is the virtual machine itself.
+- **Timers.** A program that sleeps for 0.4 ms sleeps 0.8 ms in Coble and 2.8 ms in OrbStack.
+- **Cold start** (Coble only, 5 rounds): 0.49 s until `docker info` answers, 0.65 s until a first
+  container has run. For OrbStack the test would have stopped containers in use.
+  `bench/compare.py --cold orbstack cold` measures it.
+
+### The article, checked
+
+[ComputingForGeeks](https://computingforgeeks.com/docker-desktop-vs-orbstack-vs-colima/) compared
+Docker Desktop, OrbStack, Colima and Apple's `container` on an M4 with 24 GB. Its tests are part of
+`bench/compare.py`. What this Mac says about its figures for OrbStack:
+
+| | Article | Here | |
+|---|---:|---:|---|
+| Unpack 20,000 files into a Mac folder | 3.42 s | 3.32 s | about the same |
+| `docker run --rm alpine true` | 1.22 s | 0.31 s | not confirmed |
+| Compose stack until healthy | 19.4 s, 12.9 repeated | 3.7 s | not confirmed; another stack |
+| Memory with one nginx | 1.0 GB | 3.6 GB | not comparable: here with Kubernetes, after 20 hours |
+| amd64 against arm64, the same Python loop | 2.2 × as long | 2.2 × as long | confirmed. Coble: 1.7 × |
+
+## 7. The two tools
+
+- **REA** reads finished programs. On OrbStack that is what its terms forbid, so it was only used on
+  Coble's own output. It reads the complete configuration out of the kernel image, which showed that
+  any program could load BPF code where a container's system call filter is off: now only root can.
+  Its check for build paths led to the user name of whoever builds Coble in every program: now it
+  stays out.
+- **rust-anything** ports source code to Rust with recorded cases as proof. OrbStack's source isn't
+  public, and every other part existed as a Rust crate or runs inside Linux, so there was nothing to
+  port. It was not used.
+
+## Sources
+
+Vendors and projects: [OrbStack architecture](https://docs.orbstack.dev/architecture),
+[its benchmarks](https://docs.orbstack.dev/benchmarks), [its fast file system](https://orbstack.dev/blog/fast-filesystem),
+[its terms](https://docs.orbstack.dev/legal/terms),
+[Docker VMM](https://docker.com/blog/announcing-docker-vmm),
+[Apple container releases](https://github.com/apple/container/releases),
+[Apple on vmnet and containers, WWDC26](https://developer.apple.com/videos/play/wwdc2026/224/),
+[Rosetta in Linux VMs](https://developer.apple.com/tutorials/data/documentation/virtualization/running-intel-binaries-in-linux-vms.md),
+[Kiri](https://github.com/libracoder/kiri) and [its comparison](https://runkiri.com/blog/posts/kiri-vs-orbstack/),
+[ArcBox](https://github.com/arcboxlabs/arcbox), [berth](https://github.com/adrianodias8/berth).
+
+Building blocks: [libkrun](https://github.com/libkrun/libkrun) and
+[its kernel](https://github.com/libkrun/libkrunfw), [vmnet-helper](https://github.com/nirs/vmnet-helper),
+[Tauri 2.13](https://v2.tauri.app/release/tauri/v2.13.0/),
+[Docker's kernel check](https://github.com/moby/moby/blob/master/contrib/check-config.sh),
+[binfmt_misc](https://docs.kernel.org/admin-guide/binfmt-misc.html),
+[FEX](https://github.com/FEX-Emu/FEX) with its issues
+[5810](https://github.com/FEX-Emu/FEX/issues/5810), [5901](https://github.com/FEX-Emu/FEX/issues/5901),
+[6161](https://github.com/FEX-Emu/FEX/issues/6161) and [5115](https://github.com/FEX-Emu/FEX/issues/5115),
+[Podman on FEX](https://github.com/containers/podman/discussions/28549).
+
+Measurements by others: [ComputingForGeeks](https://computingforgeeks.com/docker-desktop-vs-orbstack-vs-colima/),
+[DDEV](https://ddev.com/blog/docker-performance), [Apple container 1.0](https://tech.grahammiranda.com/apple-container-1-0/).

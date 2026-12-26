@@ -1,0 +1,283 @@
+//! Hot reload and long caches. Follows changes on the Mac below the folders that running
+//! containers have mounted, and tells the guest about each one: its kernel drops what it cached
+//! for the file and wakes inotify watchers. Changes made by the guest itself are not reported.
+
+use crate::config::Config;
+use krun_devices::virtio::fs::macos::watch::{changed_in, set_roots};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{CStr, CString, OsStr, c_char, c_void},
+    fs, io,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
+    path::{Path, PathBuf},
+    ptr::null,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
+    time::Duration,
+};
+use tokio::{io::AsyncWriteExt, net::UnixStream, sync::mpsc};
+
+/// Batches of `<inotify mask> <path>\0`.
+static QUEUE: OnceLock<mpsc::Sender<Vec<u8>>> = OnceLock::new();
+static LOST: AtomicBool = AtomicBool::new(false);
+/// No path: anything may have changed.
+const EVERYTHING: &[u8] = b"0 \0";
+
+/// Passes changes on for as long as the process lives.
+pub fn start(cfg: Arc<Config>) {
+    let (tx, mut rx) = mpsc::channel(256);
+    if QUEUE.set(tx).is_err() {
+        return;
+    }
+    tokio::spawn(async move {
+        loop {
+            if let Err(e) = deliver(&cfg, &mut rx).await {
+                log::warn!("telling the guest about changed files: {e}");
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    });
+}
+
+async fn deliver(cfg: &Config, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
+    let mut guest = UnixStream::connect(cfg.path("ctl.sock")).await?;
+    guest.write_all(b"changes\n").await?;
+    LOST.store(true, Relaxed); // a broken earlier connection may have swallowed some
+    while let Some(batch) = rx.recv().await {
+        guest.write_all(&batch).await?;
+        if LOST.swap(false, Relaxed) {
+            guest.write_all(EVERYTHING).await?;
+        }
+    }
+    Ok(())
+}
+
+fn queue(batch: Vec<u8>) {
+    // A full queue means more batches follow, and the next one delivered makes up for this one.
+    if QUEUE.get().is_some_and(|q| q.try_send(batch).is_err()) {
+        LOST.store(true, Relaxed);
+    }
+}
+
+/// A stream for each mounted folder. One for all of them would have to be replaced whenever a
+/// container starts, and macOS loses the last few milliseconds of events then.
+#[derive(Default)]
+pub struct Watcher(BTreeMap<PathBuf, Stream>);
+
+impl Watcher {
+    /// Follows exactly these mounted folders from now on. Sources outside the shares, such as the
+    /// engine's socket, are the guest's own files.
+    pub fn set<'a>(&mut self, sources: impl Iterator<Item = &'a PathBuf>, shares: &[String]) {
+        let shared = |p: &Path| shares.iter().any(|s| p.starts_with(s));
+        // Changes that others make to a network drive are never reported.
+        let roots: BTreeSet<_> = sources
+            .filter_map(|p| fs::canonicalize(p).ok())
+            .filter(|p| shared(p) && p.is_dir() && disk(p) & libc::MNT_LOCAL != 0)
+            .collect();
+        if self.0.keys().eq(&roots) {
+            return;
+        }
+        for root in &roots {
+            if !self.0.contains_key(root)
+                && let Some(stream) = Stream::new(root)
+            {
+                self.0.insert(root.clone(), stream);
+            }
+        }
+        // The file server relies on a stream only after it started, and no longer when it ends.
+        let id = |p: &PathBuf| fs::metadata(p).ok().map(|m| (m.dev() as i32, m.ino()));
+        let watched = self.0.keys().filter(|root| roots.contains(*root));
+        set_roots(watched.filter_map(id).collect());
+        let before = self.0.len();
+        self.0.retain(|root, _| roots.contains(root));
+        if self.0.len() < before {
+            queue(EVERYTHING.to_vec());
+        }
+        log::debug!("watching {} folders", self.0.len());
+    }
+}
+
+/// The mount flags of the disk that has this file.
+fn disk(path: &Path) -> i32 {
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return 0;
+    };
+    // SAFETY: statfs only writes to the struct, and an all-zero one is valid.
+    unsafe {
+        let mut st: libc::statfs = std::mem::zeroed();
+        libc::statfs(path.as_ptr(), &mut st);
+        st.f_flags as i32
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// FSEvents
+
+type Callback =
+    extern "C" fn(*const c_void, *mut c_void, usize, *const *const c_char, *const u32, *const u64);
+
+#[link(name = "CoreServices", kind = "framework")]
+unsafe extern "C" {
+    static kCFTypeArrayCallBacks: c_void;
+    fn CFStringCreateWithFileSystemRepresentation(
+        a: *const c_void,
+        s: *const c_char,
+    ) -> *const c_void;
+    fn CFArrayCreate(
+        a: *const c_void,
+        v: *const *const c_void,
+        n: isize,
+        cb: *const c_void,
+    ) -> *const c_void;
+    fn CFRelease(o: *const c_void);
+    fn FSEventStreamCreate(
+        allocator: *const c_void,
+        callback: Callback,
+        context: *const c_void,
+        paths: *const c_void,
+        since: u64,
+        latency: f64,
+        flags: u32,
+    ) -> *mut c_void;
+    fn FSEventStreamSetDispatchQueue(stream: *mut c_void, queue: *mut c_void);
+    fn FSEventStreamStart(stream: *mut c_void) -> u8;
+    fn FSEventStreamStop(stream: *mut c_void);
+    fn FSEventStreamInvalidate(stream: *mut c_void);
+    fn FSEventStreamRelease(stream: *mut c_void);
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut c_void;
+}
+
+struct Stream(*mut c_void);
+// SAFETY: FSEvents streams may be used from any thread, one at a time.
+unsafe impl Send for Stream {}
+
+impl Stream {
+    fn new(root: &Path) -> Option<Self> {
+        const NO_DEFER: u32 = 0x2;
+        const WATCH_ROOT: u32 = 0x4;
+        const IGNORE_SELF: u32 = 0x8;
+        const FILE_EVENTS: u32 = 0x10;
+        const FLAGS: u32 = NO_DEFER | WATCH_ROOT | IGNORE_SELF | FILE_EVENTS;
+        const SINCE_NOW: u64 = u64::MAX;
+        let root = CString::new(root.as_os_str().as_bytes()).ok()?;
+        // SAFETY: every CF object is released once, and the stream retains what it needs.
+        unsafe {
+            let path = CFStringCreateWithFileSystemRepresentation(null(), root.as_ptr());
+            if path.is_null() {
+                return None;
+            }
+            let paths = CFArrayCreate(null(), &path, 1, &raw const kCFTypeArrayCallBacks);
+            let stream =
+                FSEventStreamCreate(null(), on_events, null(), paths, SINCE_NOW, 0.01, FLAGS);
+            CFRelease(path);
+            CFRelease(paths);
+            if stream.is_null() {
+                return None;
+            }
+            let stream = Self(stream);
+            FSEventStreamSetDispatchQueue(stream.0, dispatch_get_global_queue(0, 0));
+            (FSEventStreamStart(stream.0) != 0).then_some(stream)
+        }
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        // SAFETY: the stream was created and given a queue in `new`, and is not used after this.
+        unsafe {
+            FSEventStreamStop(self.0);
+            FSEventStreamInvalidate(self.0);
+            FSEventStreamRelease(self.0);
+        }
+    }
+}
+
+extern "C" fn on_events(
+    _: *const c_void,
+    _: *mut c_void,
+    count: usize,
+    paths: *const *const c_char,
+    flags: *const u32,
+    _: *const u64,
+) {
+    // SAFETY: FSEvents passes `count` C strings and flags that live until this returns.
+    let events = unsafe {
+        let paths = std::slice::from_raw_parts(paths, count);
+        let flags = std::slice::from_raw_parts(flags, count);
+        paths.iter().map(|p| CStr::from_ptr(*p)).zip(flags)
+    };
+    let mut batch = Vec::new();
+    let mut parent = (PathBuf::new(), false);
+    for (path, flags) in events {
+        let Some(mask) = inotify_mask(*flags) else {
+            changed_in(0, 0);
+            batch.extend(EVERYTHING);
+            continue;
+        };
+        let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let Some(dir) = path.parent() else { continue };
+        if parent.0 != dir {
+            let known = |m: fs::Metadata| changed_in(m.dev() as i32, m.ino());
+            // On exFAT and FAT, the file server does not know files by number.
+            let known = fs::symlink_metadata(dir).is_ok_and(known);
+            parent = (dir.into(), known || disk(dir) & libc::MNT_DOVOLFS == 0);
+        }
+        // The guest has cached nothing, and watches nothing, in folders it never looked at.
+        if parent.1 {
+            batch.extend(format!("{mask} ").as_bytes());
+            batch.extend(path.as_os_str().as_bytes());
+            batch.push(0);
+        }
+    }
+    if !batch.is_empty() {
+        queue(batch);
+    }
+}
+
+/// None if events were lost or a watched folder itself moved.
+fn inotify_mask(flags: u32) -> Option<u32> {
+    // MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped, RootChanged, Mount, Unmount
+    if flags & 0xef != 0 {
+        return None;
+    }
+    let when = |fsevents: u32, inotify: u32| if flags & fsevents != 0 { inotify } else { 0 };
+    const CREATED: u32 = 0x100;
+    const REMOVED: u32 = 0x200;
+    const RENAMED: u32 = 0x800;
+    const MODIFIED: u32 = 0x1000;
+    const CLONED: u32 = 0x40_0000;
+    const METADATA: u32 = 0x400 | 0x2000 | 0x4000 | 0x8000; // inode, Finder info, owner, xattr
+    // Flags of quick successive changes arrive merged, so the guest checks what is there now.
+    Some(
+        when(CREATED | RENAMED | CLONED, 0x100) // IN_CREATE
+            | when(REMOVED | RENAMED, 0x200) // IN_DELETE
+            | when(MODIFIED | CLONED, 0x2) // IN_MODIFY
+            | when(METADATA, 0x4), // IN_ATTRIB
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reports_changes_below_a_root() {
+        let dir = std::env::temp_dir().join(format!("coble-watch-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let (tx, mut rx) = mpsc::channel(16);
+        QUEUE.set(tx).unwrap();
+        // Not through `Watcher`: no guest knows this folder, so its events would be filtered out.
+        assert_eq!(inotify_mask(0x1000 | 0x10000), Some(0x2));
+        assert_eq!(inotify_mask(0x800 | 0x10000), Some(0x300));
+        assert_eq!(inotify_mask(0x1), None);
+        let mut w = Watcher::default();
+        let sources = [dir.clone(), dir.join("missing"), "/usr".into()];
+        w.set(sources.iter(), &["/private/var/folders".into()]);
+        assert_eq!(w.0.len(), 1);
+        w.set([].iter(), &[]);
+        assert_eq!(rx.try_recv().unwrap(), EVERYTHING);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

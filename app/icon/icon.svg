@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="sea" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1fb5ad"/>
+      <stop offset="0.62" stop-color="#0c7a83"/>
+      <stop offset="1" stop-color="#07424f"/>
+    </linearGradient>
+    <linearGradient id="hull" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#cfeae8"/>
+    </linearGradient>
+    <clipPath id="tile"><rect x="100" y="100" width="824" height="824" rx="186"/></clipPath>
+  </defs>
+  <g clip-path="url(#tile)">
+    <rect x="100" y="100" width="824" height="824" fill="url(#sea)"/>
+    <path d="M100 724 C180 690 250 690 330 724 S480 758 560 724 S710 690 790 724 S880 745 924 730 V924 H100 Z" fill="#0b6a75" opacity="0.85"/>
+    <g>
+      <rect x="352" y="418" width="122" height="122" rx="20" fill="#ffd166"/>
+      <rect x="490" y="418" width="122" height="122" rx="20" fill="#9fe3dc"/>
+      <rect x="421" y="280" width="122" height="122" rx="20" fill="#f4fffd"/>
+    </g>
+    <path d="M236 556 H640 C716 548 772 508 812 440 C822 600 752 742 622 742 H384 C294 742 246 664 236 556 Z" fill="url(#hull)"/>
+    <path d="M262 616 H700" stroke="#0c7a83" stroke-width="16" stroke-linecap="round" opacity="0.55"/>
+    <path d="M100 776 C180 742 250 742 330 776 S480 810 560 776 S710 742 790 776 S880 797 924 782 V924 H100 Z" fill="#07424f"/>
+  </g>
+</svg>

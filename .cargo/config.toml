@@ -1,0 +1,4 @@
+# rust-lld ships with rustup, so the guest agent needs no C cross-toolchain.
+[target.aarch64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-self-contained=yes", "-C", "target-cpu=apple-m1"]

@@ -1,0 +1,949 @@
+Changes to FEX 2612.1 (https://github.com/FEX-Emu/FEX, MIT licence) for Linux containers.
+
+Correctness:
+- Signals reach the program at loop starts, around system calls and at jumps between translated
+  blocks only, with the registers of that place. Go interrupts goroutines at any instruction and
+  crashed (FEX issue 5810), a signal during a system call could corrupt the stack (5901), and a
+  jump to a new block reported an old address (part of 6161). After a handler that continues
+  elsewhere, the emulator's own stack starts again instead of growing.
+- A position-independent program that doesn't start at address 0 (Alpine's Go) lost the end of its
+  data: the heap was placed over it and then unmapped.
+- The allocator cleared one page too many when it took over a region.
+- Code written through a second view of the same memory went unnoticed if that view was new or had just
+  become writable, so the old code ran on. .NET writes every function that way, and crashed. After a
+  change of protection the rest of a view also pointed to the wrong place in its file. And a page was
+  protected only after its code had been translated: a change by another thread meanwhile was lost.
+- The old folder call (getdents) returned records 8 bytes longer than Linux does, each running into the
+  next one. MySQL 5.7 crashed on it, and FEX issue 5115 looks like the same bug.
+- Every program had /proc open and saw that in its own list of open files. Chrome ends when it finds an
+  open folder there.
+
+Containers:
+- No FEXServer, and no settings folder. The search for settings created ~/.config/fex-emu, which
+  ended up in every image built for amd64.
+
+Speed:
+- Translation stops exploring branches after 100 instructions. Node starts in half the time, and
+  computing keeps its speed.
+- The 32-bit allocator unmaps a range with one call instead of one for each page, the 64-bit one
+  marks pages a word at a time, and its lists no longer take a 2 MB page in every process.
+
+diff --git a/FEXCore/Source/Interface/Config/Config.cpp b/FEXCore/Source/Interface/Config/Config.cpp
+index 7398a02..5e5355a 100644
+--- a/FEXCore/Source/Interface/Config/Config.cpp
++++ b/FEXCore/Source/Interface/Config/Config.cpp
+@@ -112,20 +112,8 @@ const fextl::string& GetCacheDirectory() {
+ fextl::string GetApplicationConfig(const std::string_view Program, bool Global) {
+   fextl::string ConfigFile = GetConfigDirectory(Global);
+ 
+-  if (!Global && !FHU::Filesystem::Exists(ConfigFile) && !FHU::Filesystem::CreateDirectories(ConfigFile)) {
+-    LogMan::Msg::DFmt("Couldn't create config directory: '{}'", ConfigFile);
+-    // Let's go local in this case
+-    return fextl::fmt::format("./{}.json", Program);
+-  }
+-
+   ConfigFile += "AppConfig/";
+ 
+-  // Attempt to create the local folder if it doesn't exist
+-  if (!Global && !FHU::Filesystem::Exists(ConfigFile) && !FHU::Filesystem::CreateDirectories(ConfigFile)) {
+-    // Let's go local in this case
+-    return fextl::fmt::format("./{}.json", Program);
+-  }
+-
+   return fextl::fmt::format("{}{}.json", ConfigFile, Program);
+ }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Core.cpp b/FEXCore/Source/Interface/Core/Core.cpp
+index 9340b62..407a93d 100644
+--- a/FEXCore/Source/Interface/Core/Core.cpp
++++ b/FEXCore/Source/Interface/Core/Core.cpp
+@@ -364,10 +364,8 @@ bool ContextImpl::InitCore() {
+   // Set up the SignalDelegator config since core is initialized.
+   SignalDelegation->SetConfig(Dispatcher->MakeSignalDelegatorConfig());
+ 
+-  if (Config.GdbServer) {
+-    // If gdbserver is enabled then this needs to be enabled.
+-    Config.NeedsPendingInterruptFaultCheck = true;
+-  }
++  // Asynchronous signals wait for a point where the guest's state is complete.
++  Config.NeedsPendingInterruptFaultCheck = true;
+ 
+   if constexpr (BLOCK_DEBUGGING) {
+     // If the developer wants to do any single-stepping points or watch points.
+@@ -986,15 +984,13 @@ uintptr_t ContextImpl::CompileBlock(FEXCore::Core::CpuStateFrame* Frame, uint64_
+   fextl::vector<uint64_t> CodePages;
+ 
+   if (NeedsAddGuestCodeRanges) {
+-    // Track in the guest to host map all entrypoints for all pages the compiled block touches, if any page didn't previously
+-    // contain code, inform the frontend so it can setup SMC detection.
++    // Track in the guest to host map all entrypoints for all pages the compiled block touches. The decoder already
++    // informed the frontend about pages that didn't contain code before, so it could setup SMC detection.
+     auto BlockInfo = Thread->FrontendDecoder->GetDecodedBlockInfo();
+     CodePages.reserve(BlockInfo->CodePages.size());
+     CodePages.insert(CodePages.end(), BlockInfo->CodePages.begin(), BlockInfo->CodePages.end());
+     for (auto CodePage : BlockInfo->CodePages) {
+-      if (Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE)) {
+-        SyscallHandler->MarkGuestExecutableRange(Thread, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+-      }
++      Thread->LookupCache->AddBlockExecutableRange(Thread, BlockInfo->EntryPoints, CodePage, FEXCore::Utils::FEX_PAGE_SIZE);
+     }
+   }
+ 
+diff --git a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+index 1fb812a..10defc4 100644
+--- a/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/Dispatcher/Dispatcher.cpp
+@@ -250,6 +250,21 @@ void Dispatcher::EmitDispatcher() {
+     ret();
+   }
+ 
++#ifndef _WIN32
++  // Trigger segfault if any deferred signals are pending
++  auto EmitInterruptCheck = [&]() {
++    constexpr size_t InterruptPageOffset =
++      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
++    if constexpr (InterruptPageOffset <= 32760) {
++      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
++    } else {
++      // Need to use vector 128-bit store for this range.
++      // Doesn't matter which register we use to store.
++      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
++    }
++  };
++#endif
++
+   // Clobbers TMP1/2
+   auto EmitSignalGuardedRegion = [&](auto Body) {
+ #ifndef _WIN32
+@@ -276,16 +291,7 @@ void Dispatcher::EmitDispatcher() {
+     sub(ARMEmitter::Size::i64Bit, TMP2, TMP2, 1);
+     str(TMP2, STATE, offsetof(FEXCore::Core::CPUState, DeferredSignalRefCount));
+ 
+-    // Trigger segfault if any deferred signals are pending
+-    constexpr size_t InterruptPageOffset =
+-      offsetof(FEXCore::Core::InternalThreadState, InterruptFaultPage) - offsetof(FEXCore::Core::InternalThreadState, BaseFrameState);
+-    if constexpr (InterruptPageOffset <= 32760) {
+-      str(ARMEmitter::XReg::zr, STATE, InterruptPageOffset);
+-    } else {
+-      // Need to use vector 128-bit store for this range.
+-      // Doesn't matter which register we use to store.
+-      str(ARMEmitter::QReg::q0, STATE, InterruptPageOffset);
+-    }
++    EmitInterruptCheck();
+ #endif
+   };
+ 
+@@ -533,6 +539,12 @@ void Dispatcher::EmitDispatcher() {
+     LoadConstant(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r0, 0xFFFF);
+     str(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, InSyscallInfo));
+ 
++#ifndef _WIN32
++    // The call may block, and a signal that arrived just before must not wait for its end.
++    // From here on signals are delivered at once.
++    EmitInterruptCheck();
++#endif
++
+     ldr(ARMEmitter::XReg::x0, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerObj));
+     ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
+     mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
+diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
+index 94e4ac5..7d6ed0f 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.cpp
++++ b/FEXCore/Source/Interface/Core/Frontend.cpp
+@@ -1541,6 +1541,14 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
+   }
+ }
+ 
++// A page is protected before it is read: a write from now on waits until this translation can be thrown away.
++void Decoder::AddCodePage(uint64_t Page) {
++  CurrentCodePage = Page;
++  if (BlockInfo.CodePages.insert(Page).second && !Thread->LookupCache->HasCode(Page)) {
++    CTX->SyscallHandler->MarkGuestExecutableRange(Thread, Page, FEXCore::Utils::FEX_PAGE_SIZE);
++  }
++}
++
+ void Decoder::PruneInlinedBranchDataMasks() {
+   for (auto& Block : BlockInfo.Blocks) {
+     if (!Block.DataMasks.size()) {
+@@ -1632,14 +1640,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+         break;
+       }
+ 
+-      if (OpMinPage != CurrentCodePage) {
+-        CurrentCodePage = OpMinPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
+-      }
+-
+-      if (OpMaxPage != CurrentCodePage) {
+-        CurrentCodePage = OpMaxPage;
+-        BlockInfo.CodePages.insert(CurrentCodePage);
++      for (auto Page : {OpMinPage, OpMaxPage}) {
++        if (Page != CurrentCodePage) {
++          AddCodePage(Page);
++        }
+       }
+ 
+       LastFieldReadSize = 0;
+@@ -1756,6 +1760,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+     CurrentBlockTargets.clear();
+     EntryBlock = false;
+ 
++    // Enough for a hot loop. What lies behind further branches is translated when it runs.
++    FinalInstruction |= TotalInstructions >= 100;
++
+     if (Pausing && !BlocksToDecode.empty() && !FinalInstruction) {
+       Paused = true;
+       BlockResume = -1;
+@@ -1825,9 +1832,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+   // Entry is a jump target
+   BlocksToDecode = {PC};
+ 
+-  CurrentCodePage = PC & FEXCore::Utils::FEX_PAGE_MASK;
+-
+-  BlockInfo.CodePages = {CurrentCodePage};
++  BlockInfo.CodePages.clear();
++  AddCodePage(PC & FEXCore::Utils::FEX_PAGE_MASK);
+ 
+   EntryBlock = true;
+   FinalInstruction = false;
+diff --git a/FEXCore/Source/Interface/Core/Frontend.h b/FEXCore/Source/Interface/Core/Frontend.h
+index ade14bc..26085e7 100644
+--- a/FEXCore/Source/Interface/Core/Frontend.h
++++ b/FEXCore/Source/Interface/Core/Frontend.h
+@@ -118,6 +118,7 @@ private:
+ 
+   void DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block);
+   void PruneInlinedBranchDataMasks();
++  void AddCodePage(uint64_t Page);
+ 
+   // Check for the number of bytes that are able to be decoded as executable
+   // Size: Returns Size if able to decode all bytes.
+diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+index fa9c8c8..dd23250 100644
+--- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
+@@ -542,6 +542,8 @@ uint64_t Arm64JITCore::ExitFunctionLink(FEXCore::Core::CpuStateFrame* Frame, FEX
+   bool TFSet = Thread->CurrentFrame->State.flags[X86State::RFLAG_TF_RAW_LOC];
+   uintptr_t HostCode {};
+   auto GuestRip = Record->GuestRIP;
++  // A signal that waited for the end of this call reports this address.
++  Frame->State.rip = GuestRip;
+ 
+   if (TFSet) {
+     // If TF is set, the cache must be skipped as different code needs to be generated.
+@@ -939,6 +941,25 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+   PendingTargetLabel = nullptr;
+   PendingCallReturnTargetLabel = nullptr;
+ 
++  // Blocks that a later block jumps back to: a waiting signal must get its turn in each loop.
++  fextl::vector<bool> Seen(IR->GetHeader()->BlockCount);
++  fextl::vector<bool> LoopHeader(IR->GetHeader()->BlockCount);
++  const auto MarkTarget = [&](IR::OrderedNodeWrapper Node) {
++    const auto ID = IR->GetOp<IR::IROp_CodeBlock>(Node)->ID;
++    LoopHeader[ID] = LoopHeader[ID] || Seen[ID];
++  };
++  for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
++    Seen[BlockHeader->C<IR::IROp_CodeBlock>()->ID] = true;
++    for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
++      if (IROp->Op == IR::OP_JUMP) {
++        MarkTarget(IROp->C<IR::IROp_Jump>()->TargetBlock);
++      } else if (IROp->Op == IR::OP_CONDJUMP) {
++        MarkTarget(IROp->C<IR::IROp_CondJump>()->TrueBlock);
++        MarkTarget(IROp->C<IR::IROp_CondJump>()->FalseBlock);
++      }
++    }
++  }
++
+   for (auto [BlockNode, BlockHeader] : IR->GetBlocks()) {
+     auto BlockIROp = BlockHeader->CW<FEXCore::IR::IROp_CodeBlock>();
+ #if defined(ASSERTIONS_ENABLED) && ASSERTIONS_ENABLED
+@@ -952,9 +973,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+       // if there's a pending branch, and it is not fall-through
+       if (PendingTargetLabel && PendingTargetLabel != Target) {
+-        if (PendingTargetLabel->Backward.Location) {
+-          EmitSuspendInterruptCheck();
+-        }
+         b_OrRestart(PendingTargetLabel);
+         PendingTargetLabel = nullptr;
+       }
+@@ -987,6 +1005,12 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+       PendingTargetLabel = nullptr;
+ 
+       BindOrRestart(Target);
++
++      // Loops inside of one guest instruction have no guest address of their own, and no complete state.
++      if (LoopHeader[BlockIROp->ID] && (BlockIROp->EntryPoint || BlockIROp->GuestEntryOffset)) {
++        DebugData->GuestOpcodes.push_back({BlockIROp->GuestEntryOffset, GetCursorAddress<uint8_t*>() - CodeData.BlockBegin});
++        EmitSuspendInterruptCheck();
++      }
+     }
+ 
+     for (auto [CodeNode, IROp] : IR->GetCode(BlockNode)) {
+@@ -1008,9 +1032,6 @@ CPUBackend::CompiledCode Arm64JITCore::EmitJITCode(uint64_t Entry, uint64_t Size
+ 
+   // Make sure last branch is generated. It certainly can't be eliminated here.
+   if (PendingTargetLabel) {
+-    if (PendingTargetLabel->Backward.Location) {
+-      EmitSuspendInterruptCheck();
+-    }
+     b_OrRestart(PendingTargetLabel);
+   }
+   PendingTargetLabel = nullptr;
+diff --git a/FEXCore/Source/Interface/Core/LookupCache.h b/FEXCore/Source/Interface/Core/LookupCache.h
+index 391d485..d467ddf 100644
+--- a/FEXCore/Source/Interface/Core/LookupCache.h
++++ b/FEXCore/Source/Interface/Core/LookupCache.h
+@@ -125,6 +125,11 @@ struct GuestToHostMap {
+     return BlockList.erase(Address) != 0;
+   }
+ 
++  bool HasCode(uint64_t Page) {
++    auto lk = AcquireReadLock();
++    return CodePages.contains(Page >> 12);
++  }
++
+   void InvalidateRange(uint64_t Start, uint64_t Length) {
+     auto lk = AcquireWriteLock();
+ 
+@@ -282,6 +287,10 @@ public:
+ 
+   GuestToHostMap* Shared = nullptr;
+ 
++  bool HasCode(uint64_t Page) {
++    return Shared->HasCode(Page);
++  }
++
+   // Appends a list of Block {Address} to CodePages [Start, Start + Length)
+   // Returns true if new pages are marked as containing code
+   bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
+diff --git a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp b/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
+index b136ec5..2466e63 100644
+--- a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
++++ b/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
+@@ -123,7 +123,7 @@ private:
+ 
+       // Use madvise to set the full tracking region to zero.
+       // This ensures unused pages are zero, while not having the backing pages consuming memory.
+-      auto* MemoryAsBytes = reinterpret_cast<uint8_t*>(Region->UsedPages.Memory);
++      auto* MemoryAsBytes = reinterpret_cast<uint8_t*>(Region);
+       const auto TrackingRegionSize = Region->SlabInfo->RegionSize - ManagedSize;
+       ::madvise(MemoryAsBytes + ManagedSize, TrackingRegionSize, MADV_DONTNEED);
+ 
+@@ -402,11 +402,7 @@ again:
+     // Mark the pages as used
+     uintptr_t RegionBegin = LiveRegion->SlabInfo->Base;
+     uintptr_t MappedBegin = (AllocatedOffset - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
+-    size_t PagesSet {};
+-
+-    for (size_t i = 0; i < NumberOfPages; ++i) {
+-      PagesSet += LiveRegion->UsedPages.TestAndSet(MappedBegin + i) == false;
+-    }
++    const size_t PagesSet = LiveRegion->UsedPages.SetRange(MappedBegin, NumberOfPages);
+ 
+     // Change our last allocation region
+     LiveRegion->LastPageAllocation = MappedBegin + NumberOfPages;
+@@ -458,13 +454,10 @@ int OSAllocator_64Bit::Munmap(void* addr, size_t length) {
+     if (RegionBegin <= PtrBegin && RegionEnd > PtrEnd) {
+       // Live region fully encompasses slab range
+ 
+-      uint64_t FreedPages {};
+       uint32_t SlabPageBegin = (PtrBegin - RegionBegin) >> FEXCore::Utils::FEX_PAGE_SHIFT;
+       uint64_t PagesToFree = length >> FEXCore::Utils::FEX_PAGE_SHIFT;
+ 
+-      for (size_t i = 0; i < PagesToFree; ++i) {
+-        FreedPages += (*it)->UsedPages.TestAndClear(SlabPageBegin + i) ? 1 : 0;
+-      }
++      const uint64_t FreedPages = (*it)->UsedPages.ClearRange(SlabPageBegin, PagesToFree);
+ 
+       if (FreedPages != 0) {
+         // If we were contiuous freeing then make sure to give back the physical address space
+@@ -505,7 +498,6 @@ void OSAllocator_64Bit::AllocateMemoryRegions(fextl::vector<FEXCore::Allocator::
+     mprotect(it.Ptr, ObjectAllocSize, PROT_READ | PROT_WRITE);
+ 
+     // This enables the kernel to use transparent large pages in the allocator which can reduce memory pressure
+-    ::madvise(it.Ptr, ObjectAllocSize, MADV_HUGEPAGE);
+ 
+     FEXCore::Allocator::VirtualName("FEXMem_Misc", reinterpret_cast<void*>(it.Ptr), ObjectAllocSize);
+ 
+diff --git a/FEXCore/Source/Utils/Allocator/FlexBitSet.h b/FEXCore/Source/Utils/Allocator/FlexBitSet.h
+index c705cda..fb2cc46 100644
+--- a/FEXCore/Source/Utils/Allocator/FlexBitSet.h
++++ b/FEXCore/Source/Utils/Allocator/FlexBitSet.h
+@@ -4,6 +4,8 @@
+ #include <FEXCore/Utils/MathUtils.h>
+ #include <FEXCore/Utils/LogManager.h>
+ 
++#include <algorithm>
++#include <bit>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -32,6 +34,58 @@ struct FlexBitSet final {
+     Memory[Element / MinimumSizeBits] |= (1ULL << (Element % MinimumSizeBits));
+     return Value;
+   }
++  // Sets a range, returns how many of its elements were not set.
++  size_t SetRange(size_t Element, size_t Count) {
++    size_t Changed {};
++    while (Count) {
++      const size_t Bit = Element % MinimumSizeBits, N = std::min(Count, MinimumSizeBits - Bit);
++      const T Mask = (~T {} >> (MinimumSizeBits - N)) << Bit;
++      T& Word = Memory[Element / MinimumSizeBits];
++      Changed += std::popcount(Mask & ~Word);
++      Word |= Mask;
++      Element += N;
++      Count -= N;
++    }
++    return Changed;
++  }
++  // Clears a range, returns how many of its elements were set.
++  size_t ClearRange(size_t Element, size_t Count) {
++    size_t Changed {};
++    while (Count) {
++      const size_t Bit = Element % MinimumSizeBits, N = std::min(Count, MinimumSizeBits - Bit);
++      const T Mask = (~T {} >> (MinimumSizeBits - N)) << Bit;
++      T& Word = Memory[Element / MinimumSizeBits];
++      Changed += std::popcount(Mask & Word);
++      Word &= ~Mask;
++      Element += N;
++      Count -= N;
++    }
++    return Changed;
++  }
++  // How many elements of a range come before the first one that is set.
++  size_t UnsetAtStart(size_t Element, size_t Count) const {
++    for (size_t Done = 0; Done < Count;) {
++      const size_t Bit = (Element + Done) % MinimumSizeBits, N = std::min(Count - Done, MinimumSizeBits - Bit);
++      const T Word = (Memory[(Element + Done) / MinimumSizeBits] >> Bit) & (~T {} >> (MinimumSizeBits - N));
++      if (Word) {
++        return Done + std::countr_zero(Word);
++      }
++      Done += N;
++    }
++    return Count;
++  }
++  // How many elements of a range come after the last one that is set.
++  size_t UnsetAtEnd(size_t Element, size_t Count) const {
++    for (size_t Left = Count; Left;) {
++      const size_t Last = Element + Left - 1, Bit = Last % MinimumSizeBits, N = std::min(Left, Bit + 1);
++      const T Word = (Memory[Last / MinimumSizeBits] << (MinimumSizeBits - 1 - Bit)) & (~T {} << (MinimumSizeBits - N));
++      if (Word) {
++        return Count - Left + std::countl_zero(Word);
++      }
++      Left -= N;
++    }
++    return Count;
++  }
+   void Set(size_t Element) {
+     Memory[Element / MinimumSizeBits] |= (1ULL << (Element % MinimumSizeBits));
+   }
+@@ -53,15 +107,6 @@ struct FlexBitSet final {
+     bool FoundHole;
+   };
+ 
+-  // TODO: Make {Forward,Backward}ScanForRange faster
+-  // Currently these functions test a single bit at a time, which is fairly costly.
+-  // The compiler emits a full element load per iteration, wasting a bunch of time on loads.
+-  // If we change these functions to have a pre-amble and post-amble to align the primary loop to the element size then this can go
+-  // significantly faster.
+-  //
+-  // Once the element scanning is aligned to the element size, we can then use native count leading zero(CLZ) and count trailing zero(CTZ)
+-  // instructions on a full element to scan uint64_t elements per loop iteration.
+-
+   // Implementation details:
+   // Template argument WantUnset
+   // Used to determine if the desired range is for set or unset ranges.
+@@ -79,18 +124,12 @@ struct FlexBitSet final {
+     // Final element to iterate to.
+     const size_t FinalElement = MinimumElement + ElementCount - 1;
+ 
++    static_assert(WantUnset);
+     for (size_t CurrentPage = BeginningElement; CurrentPage >= FinalElement;) {
+-      size_t Remaining = ElementCount;
+       LOGMAN_THROW_A_FMT(CurrentPage <= BeginningElement && CurrentPage >= FinalElement, "BackwardScanForRange: Scanning less than "
+                                                                                          "available range");
+ 
+-      while (Remaining) {
+-        if (this->Get(CurrentPage - Remaining + 1) == WantUnset) {
+-          // Has an intersecting range
+-          break;
+-        }
+-        --Remaining;
+-      }
++      const size_t Remaining = ElementCount - UnsetAtStart(CurrentPage - ElementCount + 1, ElementCount);
+ 
+       if (Remaining) {
+         // If we found at least one Element hole then track that
+@@ -121,20 +160,13 @@ struct FlexBitSet final {
+     // Final element to iterate to.
+     const size_t FinalElement = ElementsInSet - ElementCount + 1;
+ 
++    static_assert(WantUnset);
+     for (size_t CurrentElement = BeginningElement; CurrentElement <= FinalElement;) {
+-      // If we have enough free space, check if we have enough free pages that are contiguous
+-      size_t Remaining = ElementCount;
+-
+       LOGMAN_THROW_A_FMT(CurrentElement >= BeginningElement && CurrentElement <= FinalElement, "ForwardScanForRange: Scanning less than "
+                                                                                                "available range");
+ 
+-      while (Remaining) {
+-        if (this->Get(CurrentElement + Remaining - 1) == WantUnset) {
+-          // Has an intersecting range
+-          break;
+-        }
+-        --Remaining;
+-      }
++      // If we have enough free space, check if we have enough free pages that are contiguous
++      const size_t Remaining = ElementCount - UnsetAtEnd(CurrentElement, ElementCount);
+ 
+       if (Remaining) {
+         // If we found at least one Element hole then track that
+diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
+index 48dfef6..8d341cf 100644
+--- a/Source/Common/Config.cpp
++++ b/Source/Common/Config.cpp
+@@ -485,51 +485,8 @@ ApplicationNames GetApplicationNames(const fextl::vector<fextl::string>& Args, b
+ }
+ 
+ void LoadConfig(fextl::string ProgramName, char** const envp, const PortableInformation& PortableInfo) {
+-  const bool IsPortable = PortableInfo.IsPortable;
+   FEX::Config::InitializeConfigs(PortableInfo);
+   FEXCore::Config::Initialize();
+-  if (!IsPortable) {
+-    FEXCore::Config::AddLayer(CreateGlobalMainLayer());
+-  }
+-#ifdef FEX_STEAM_SUPPORT
+-  // When Steam support is compiled in, load configs from "global" which is actually the FEX-Emu depot path.
+-  constexpr bool SteamPortableConfig = true;
+-#else
+-  const bool SteamPortableConfig = !IsPortable;
+-#endif
+-
+-  FEXCore::Config::AddLayer(CreateMainLayer(nullptr, ProgramName.empty() ? std::nullopt : std::optional {ProgramName}));
+-
+-  if (!ProgramName.empty()) {
+-    if (SteamPortableConfig) {
+-      FEXCore::Config::AddLayer(CreateAppLayer(ProgramName, FEXCore::Config::LayerType::LAYER_GLOBAL_APP));
+-    }
+-    FEXCore::Config::AddLayer(CreateAppLayer(ProgramName, FEXCore::Config::LayerType::LAYER_LOCAL_APP));
+-
+-    auto SteamID = getenv("SteamAppId");
+-    if (SteamID) {
+-      // If a SteamID exists then let's search for Steam application configs as well.
+-      // We want to key off both the SteamAppId number /and/ the executable since we may not want to thunk all binaries.
+-      fextl::string SteamAppName = fextl::fmt::format("Steam_{}_{}", SteamID, ProgramName);
+-      if (SteamPortableConfig) {
+-        FEXCore::Config::AddLayer(CreateAppLayer(SteamAppName, FEXCore::Config::LayerType::LAYER_GLOBAL_STEAM_APP));
+-      }
+-      FEXCore::Config::AddLayer(CreateAppLayer(SteamAppName, FEXCore::Config::LayerType::LAYER_LOCAL_STEAM_APP));
+-    }
+-  }
+-
+-  const char* AppConfig = getenv("FEX_APP_CONFIG");
+-  if (AppConfig) {
+-    fextl::string AppConfigStr = AppConfig;
+-    if (IsPortable && FHU::Filesystem::IsRelative(AppConfig)) {
+-      AppConfigStr = PortableInfo.InterpreterPath + AppConfigStr;
+-    }
+-
+-    if (FHU::Filesystem::Exists(AppConfigStr)) {
+-      FEXCore::Config::AddLayer(CreateUserOverrideLayer(AppConfigStr, ProgramName.empty() ? std::nullopt : std::optional {ProgramName}));
+-    }
+-  }
+-
+   FEXCore::Config::AddLayer(CreateEnvironmentLayer(envp));
+   FEXCore::Config::Load();
+ }
+diff --git a/Source/Tools/FEXInterpreter/ELFCodeLoader.h b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+index 5850c83..87c1582 100644
+--- a/Source/Tools/FEXInterpreter/ELFCodeLoader.h
++++ b/Source/Tools/FEXInterpreter/ELFCodeLoader.h
+@@ -147,6 +147,14 @@ class ELFCodeLoader final : public FEX::CodeLoader {
+       if (BrkBase) {
+         BrkLoadBase = LoadBase + (TotalSize - BRK_SIZE);
+       }
++
++      // From here on LoadBase is what to add to an address in the file. The first segment has the lowest one.
++      for (const auto& it : Elf.phdrs) {
++        if (it.p_type == PT_LOAD) {
++          LoadBase -= PAGE_START(it.p_vaddr);
++          break;
++        }
++      }
+     }
+ 
+     for (const auto& Header : Elf.phdrs) {
+diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+index dd2c183..181ac3a 100644
+--- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
++++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
+@@ -444,13 +444,6 @@ int main(int argc, char** argv, char** const envp) {
+     }
+   }
+ 
+-  // Ensure FEXServer is setup before config options try to pull CONFIG_ROOTFS
+-  auto SelfPath = FEX::GetSelfPath();
+-  if (!FEXServerClient::SetupClient(SelfPath.value_or(argv[0]))) {
+-    LogMan::Msg::EFmt("FEXServerClient: Failure to setup client");
+-    return -1;
+-  }
+-
+   FEX_CONFIG_OPT(LDPath, ROOTFS);
+   FEX_CONFIG_OPT(Environment, ENV);
+   FEX_CONFIG_OPT(HostEnvironment, HOSTENV);
+diff --git a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+index 02bb6bf..e78e971 100644
+--- a/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
++++ b/Source/Tools/LinuxEmulation/ArchHelpers/MContext.h
+@@ -40,6 +40,7 @@ struct X86ContextBackup {
+   FEXCore::x86_64::_libc_fpstate FPRState;
+   uint64_t sa_mask;
+   uint16_t InSyscallInfo;
++  uint64_t DispatcherSP;
+   bool FaultToTopAndGeneratedException;
+ 
+   // Guest state
+@@ -67,6 +68,7 @@ struct ArmContextBackup {
+   __uint128_t FPRs[32];
+   uint64_t sa_mask;
+   uint16_t InSyscallInfo;
++  uint64_t DispatcherSP;
+   bool FaultToTopAndGeneratedException;
+ 
+   // Guest state
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+index 7172460..9552311 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
+@@ -338,6 +338,11 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+     }
+   }
+ 
++  if (RootFSFD == AT_FDCWD) {
++    UpdatePID(::getpid()); // There is no file of our own to hide in /proc/self/fd.
++    return;
++  }
++
+   // Keep an fd open for /proc, to bypass chroot-style sandboxes
+   ProcFD = open("/proc", O_RDONLY | O_CLOEXEC);
+   if (ProcFD != -1) {
+@@ -1272,6 +1277,9 @@ uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_f
+ 
+ void FileManager::UpdatePID(uint32_t PID) {
+   CurrentPID = PID;
++  if (RootFSFD == AT_FDCWD) {
++    return;
++  }
+ 
+   // Track the inode of /proc/self/fd/<RootFSFD>, to be able to hide it
+   auto FDpath = fextl::fmt::format("self/fd/{}", RootFSFD);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
+index 60b0ef1..cb7b102 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
+@@ -271,19 +271,11 @@ int MemAllocator32Bit::Munmap(void* addr, size_t length) {
+     return 0;
+   }
+ 
+-  while (PageAddr != PageEnd) {
+-    // Always pass to munmap, it may be something allocated we aren't tracking
+-    int Result = ::munmap(reinterpret_cast<void*>(PageAddr << FEXCore::Utils::FEX_PAGE_SHIFT), FEXCore::Utils::FEX_PAGE_SIZE);
+-    if (Result != 0) {
+-      return -errno;
+-    }
+-
+-    if (MappedPages.test(PageAddr)) {
+-      MappedPages.reset(PageAddr);
+-    }
+-
+-    ++PageAddr;
++  // Always pass to munmap, it may be something allocated we aren't tracking
++  if (length && ::munmap(addr, length) != 0) {
++    return -errno;
+   }
++  SetFreePages(PageAddr, PagesLength);
+ 
+   return 0;
+ }
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+index 345f4d8..6b40d2d 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator.cpp
+@@ -189,7 +189,7 @@ ArchHelpers::Context::ContextBackup* SignalDelegator::StoreThreadState(FEXCore::
+   Context->FPStateLocation = 0;
+   Context->UContextLocation = 0;
+   Context->SigInfoLocation = 0;
+-  Context->InSyscallInfo = 0;
++  Context->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+ 
+   // Store fault to top status and then reset it
+   Context->FaultToTopAndGeneratedException = Thread->CurrentFrame->SynchronousFaultData.FaultToTopAndGeneratedException;
+@@ -278,6 +278,10 @@ void SignalDelegator::RestoreThreadState(FEXCore::Core::InternalThreadState* Thr
+ 
+   // Reset the guest state
+   memcpy(&Thread->CurrentFrame->State, &Context->GuestState, sizeof(FEXCore::Core::CPUState));
++  Thread->CurrentFrame->InSyscallInfo = Context->InSyscallInfo;
++  if (Type != RestoreType::TYPE_PAUSE) {
++    FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.DispatcherSP = Context->DispatcherSP;
++  }
+ 
+   if (Context->UContextLocation) {
+     auto Frame = Thread->CurrentFrame;
+@@ -335,10 +339,6 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     SpillSRA(Thread, ucontext, IgnoreMask);
+ 
+     ContextBackup->Flags |= ArchHelpers::Context::ContextFlags::CONTEXT_FLAG_INJIT;
+-
+-    // We are leaving the syscall information behind. Make sure to store the previous state.
+-    ContextBackup->InSyscallInfo = Thread->CurrentFrame->InSyscallInfo;
+-    Thread->CurrentFrame->InSyscallInfo = 0;
+   } else {
+     if (!IsAddressInDispatcher(OldPC)) {
+       // This is likely to cause issues but in some cases it isn't fatal
+@@ -352,6 +352,14 @@ bool SignalDelegator::HandleDispatcherGuestSignal(FEXCore::Core::InternalThreadS
+     }
+   }
+ 
++  // We are leaving the syscall information behind. StoreThreadState kept it.
++  Frame->InSyscallInfo = 0;
++
++  // The handler's blocks start with this stack pointer.
++  auto& DispatcherSP = FEX::HLE::ThreadManager::GetStateObjectFromFEXCoreThread(Thread)->SignalInfo.DispatcherSP;
++  ContextBackup->DispatcherSP = DispatcherSP;
++  DispatcherSP = ArchHelpers::Context::GetSp(ucontext);
++
+   uint64_t OldGuestSP = Frame->State.gregs[FEXCore::X86State::REG_RSP];
+   uint64_t NewGuestSP = OldGuestSP;
+ 
+@@ -633,8 +641,16 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+   auto SigInfo = *static_cast<siginfo_t*>(Info);
+ 
+   auto MustDeferSignal = (Thread->CurrentFrame->State.DeferredSignalRefCount.Load() != 0);
++
++  // In a system call the guest's whole state is in memory, and the call may block. Anywhere else, an instruction can be
++  // half done: a handler that changes RIP would run it twice.
++  const uint64_t PC = ArchHelpers::Context::GetPc(UContext);
++  const bool InJIT = CTX->IsAddressInCodeBuffer(Thread, PC);
++  const bool InSyscall = Thread->CurrentFrame->InSyscallInfo != 0 && !InJIT;
++  const bool AtSafePoint = InSyscall || InJIT || IsAddressInDispatcher(PC);
++
+   if (Signal == SIGSEGV && SigInfo.si_code == SEGV_ACCERR && SigInfo.si_addr == reinterpret_cast<void*>(&Thread->InterruptFaultPage)) {
+-    if (!MustDeferSignal) {
++    if (!MustDeferSignal && AtSafePoint) {
+       // We just reached the end of the outermost signal-deferring section and faulted to check for pending signals.
+       // Pull a signal frame off the stack.
+ 
+@@ -665,6 +681,7 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+     } else {
+ #ifdef ARCHITECTURE_arm64
+       // If RefCount != 0 then that means we hit an access with nested signal-deferring sections.
++      // Otherwise it's a function that the JIT called in the middle of an instruction.
+       // Increment the PC past the `str zr, [x1]` to continue code execution until we reach the outermost section.
+       ArchHelpers::Context::SetPc(UContext, ArchHelpers::Context::GetPc(UContext) + 4);
+       return;
+@@ -674,7 +691,9 @@ void SignalDelegator::HandleGuestSignal(FEX::HLE::ThreadStateObject* ThreadObjec
+       ERROR_AND_DIE_FMT("X86 shouldn't hit this InterruptFaultPage");
+ #endif
+     }
+-  } else if (IsAsyncSignal(&SigInfo, Signal) && MustDeferSignal) {
++  } else if (IsAsyncSignal(&SigInfo, Signal) &&
++             (MustDeferSignal ||
++              (!InSyscall && ThreadObject->SignalInfo.DeferredSignalFrames.size() < ThreadObject->SignalInfo.DeferredSignalFrames.capacity()))) {
+     // If the signal is asynchronous (as determined by si_code) and FEX is in a state of needing
+     // to defer the signal, then add the signal to the thread's signal queue.
+     LOGMAN_THROW_A_FMT(ThreadObject->SignalInfo.DeferredSignalFrames.size() != ThreadObject->SignalInfo.DeferredSignalFrames.capacity(),
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+index fa62609..209cd11 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SignalDelegator/GuestFramesManagement.cpp
+@@ -130,8 +130,9 @@ void SignalDelegator::RestoreFrame_x64(FEXCore::Core::InternalThreadState* Threa
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc_mcontext.gregs[FEXCore::x86_64::FEX_REG_RIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Neither the interrupted block nor its system call runs on: leave the call, give back their part of the stack.
++    Frame->InSyscallInfo = 0;
++    ArchHelpers::Context::SetSp(ucontext, Context->DispatcherSP ? Context->DispatcherSP : Frame->ReturningStackLocation);
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -210,8 +211,9 @@ void SignalDelegator::RestoreFrame_ia32(FEXCore::Core::InternalThreadState* Thre
+   SigFrame_i32* guest_uctx = reinterpret_cast<SigFrame_i32*>(Context->UContextLocation);
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->sc.ip || Context->FaultToTopAndGeneratedException) {
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Neither the interrupted block nor its system call runs on: leave the call, give back their part of the stack.
++    Frame->InSyscallInfo = 0;
++    ArchHelpers::Context::SetSp(ucontext, Context->DispatcherSP ? Context->DispatcherSP : Frame->ReturningStackLocation);
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+@@ -289,8 +291,9 @@ void SignalDelegator::RestoreRTFrame_ia32(FEXCore::Core::InternalThreadState* Th
+   // If the guest modified the RIP then we need to take special precautions here
+   if (Context->OriginalRIP != guest_uctx->uc.uc_mcontext.gregs[FEXCore::x86::FEX_REG_EIP] || Context->FaultToTopAndGeneratedException) {
+ 
+-    // Restore previous `InSyscallInfo` structure.
+-    Frame->InSyscallInfo = Context->InSyscallInfo;
++    // Neither the interrupted block nor its system call runs on: leave the call, give back their part of the stack.
++    Frame->InSyscallInfo = 0;
++    ArchHelpers::Context::SetSp(ucontext, Context->DispatcherSP ? Context->DispatcherSP : Frame->ReturningStackLocation);
+ 
+     // Hack! Go back to the top of the dispatcher top
+     // This is only safe inside the JIT rather than anything outside of it
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+index a7a432b..f9cf1b3 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.cpp
+@@ -104,30 +104,30 @@ uint64_t GetDentsEmulation(int fd, T* dirp, uint32_t count) {
+         break;
+       }
+ 
+-      size_t NewRecLen = FEXCore::AlignUp(Tmp->d_reclen - (sizeof(std::remove_reference<decltype(*Tmp)>::type) - sizeof(*Outgoing)),
+-                                          alignof(decltype(Tmp->d_ino)));
++      // Both records can start at the same address: read first, then write. The length is the kernel's:
++      // the name, its null character and the type, and it is never more than what getdents64 returned.
++      const size_t RecLen = Tmp->d_reclen;
++      const auto Type = Tmp->d_type;
++      const size_t NameLength = strlen(Tmp->d_name) + 1;
++      const size_t NewRecLen = FEXCore::AlignUp(offsetof(T, d_name) + NameLength + 1, sizeof(T::d_ino));
+       Outgoing->d_ino = Tmp->d_ino;
+ 
+       // 32-bit getdents can't safely handle d_off
+       // A safe way of emulating this is to just use an incrementing offset from 1
+       Outgoing->d_off = IncrementOffset ? OffsetIndex : Tmp->d_off;
+-      size_t OffsetOfName = offsetof(std::remove_reference<decltype(*Tmp)>::type, d_name);
+       Outgoing->d_reclen = NewRecLen;
+ 
+-      // Copies null character as well
+-      size_t NameLength = Tmp->d_reclen - OffsetOfName - 1;
+       memmove(Outgoing->d_name, Tmp->d_name, NameLength);
+ 
+       // Copy the hidden d_type flag
+-      Outgoing->d_name[Outgoing->d_reclen - offsetof(T, d_name) - 1] = Tmp->d_type;
++      Outgoing->d_name[Outgoing->d_reclen - offsetof(T, d_name) - 1] = Type;
+ 
+-      TmpOffset += Tmp->d_reclen;
++      TmpOffset += RecLen;
+ 
+       if (FEX::HLE::_SyscallHandler->FM.IsProtectedFile(fd, Outgoing->d_ino)) {
+         continue;
+       }
+ 
+-      // Outgoing is 5 bytes smaller
+       Offset += NewRecLen;
+ 
+       ++OffsetIndex;
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+index d720866..0eedf97 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/Syscalls.h
+@@ -257,6 +257,8 @@ public:
+   void TrackMprotect(FEXCore::Core::InternalThreadState* Thread, void* addr, size_t len, int prot);
+   void TrackMadvise(FEXCore::Core::InternalThreadState* Thread, uintptr_t Base, uintptr_t Size, int advice);
+ 
++  void ProtectNewViews(uint64_t Base, uint64_t Length);
++
+   void InvalidateCodeRangeIfNecessary(FEXCore::Core::InternalThreadState* Thread, uint64_t Base, uint64_t Length, bool CheckPendingVMAResources) {
+     if (SMCChecks != FEXCore::Config::CONFIG_SMC_NONE) {
+       TM.InvalidateGuestCodeRange(Thread, Base, Length);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+index 94bdd37..d9e07ad 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsSMCTracking.cpp
+@@ -196,6 +196,34 @@ void SyscallHandler::MarkGuestExecutableRange(FEXCore::Core::InternalThreadState
+   }
+ }
+ 
++// These mappings just became writable. Where another view of the same memory can be run, code may have been
++// translated from it already, so they start as MarkGuestExecutableRange would have left them: protected, and
++// the first write to a page is noticed.
++void SyscallHandler::ProtectNewViews(uint64_t Base, uint64_t Length) {
++  if (SMCChecks != FEXCore::Config::CONFIG_SMC_MTRACK) {
++    return;
++  }
++
++  for (auto It = VMATracking.VMAs.lower_bound(Base + Length); It != VMATracking.VMAs.begin();) {
++    const auto& View = (--It)->second;
++    if (View.Base + View.Length <= Base) {
++      break;
++    }
++    if (!View.Flags.Shared || !View.Prot.Writable || !View.Resource) {
++      continue;
++    }
++
++    for (auto Other = View.Resource->FirstVMA; Other; Other = Other->ResourceNextVMA) {
++      const auto Start = std::max(View.Offset, Other->Offset);
++      const auto End = std::min(View.Offset + View.Length, Other->Offset + Other->Length);
++      if (Other != &View && Other->Prot.Executable && Start < End) {
++        int rv = mprotect(reinterpret_cast<void*>(Start - View.Offset + View.Base), End - Start, PROT_READ);
++        LogMan::Throw::AFmt(rv == 0, "mprotect({}, {}) failed", Start - View.Offset + View.Base, End - Start);
++      }
++    }
++  }
++}
++
+ void SyscallHandler::InvalidateGuestCodeRange(FEXCore::Core::InternalThreadState* Thread, uint64_t Start, uint64_t Length) {
+   InvalidateCodeRangeIfNecessary(Thread, Start, Length, false);
+ }
+@@ -334,6 +362,7 @@ void* SyscallHandler::GuestMmap(bool Is64Bit, FEXCore::Core::InternalThreadState
+     }
+ 
+     LateMetadata = TrackMmap(Thread, Result, length, prot, flags, fd, offset, CachedSection);
++    ProtectNewViews(Result, Size);
+     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+   }
+ 
+@@ -408,6 +437,7 @@ uint64_t SyscallHandler::GuestMremap(bool Is64Bit, FEXCore::Core::InternalThread
+       }
+     }
+     TrackMremap(Thread, reinterpret_cast<uint64_t>(old_address), old_size, new_size, flags, Result);
++    ProtectNewViews(Result, FEXCore::AlignUp(new_size, FEXCore::Utils::FEX_PAGE_SIZE));
+   }
+ 
+   InvalidateCodeRangeIfNecessaryOnRemap(Thread, reinterpret_cast<uint64_t>(old_address), Result, old_size, new_size);
+@@ -479,6 +509,7 @@ uint64_t SyscallHandler::GuestMprotect(FEXCore::Core::InternalThreadState* Threa
+     }
+ 
+     TrackMprotect(Thread, addr, len, prot);
++    ProtectNewViews(reinterpret_cast<uint64_t>(addr), FEXCore::AlignUp(len, FEXCore::Utils::FEX_PAGE_SIZE));
+   }
+ 
+   InvalidateCodeRangeIfNecessary(Thread, reinterpret_cast<uint64_t>(addr), len, false);
+@@ -544,6 +575,7 @@ uint64_t SyscallHandler::GuestShmat(bool Is64Bit, FEXCore::Core::InternalThreadS
+ 
+     Length = stat.shm_segsz;
+     TrackShmat(Thread, shmid, Result, shmflg, Length);
++    ProtectNewViews(Result, FEXCore::AlignUp(Length, FEXCore::Utils::FEX_PAGE_SIZE));
+     PendingResourceDeletion = VMATracking.HasPendingResourceDeletions();
+   }
+ 
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
+index 62490bf..573ed91 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/SyscallsVMATracking.cpp
+@@ -368,7 +368,7 @@ void VMATracking::ChangeProtectionFlags(uintptr_t Base, uintptr_t Length, VMAPro
+       // This will have the original VMA's protection flags.
+ 
+       // Make new VMA with new flags, insert for length of range
+-      auto NewOffset = OffsetDiff + CurrentBase;
++      auto NewOffset = OffsetDiff + Top;
+       auto NewLength = CurrentTop - Top;
+ 
+       auto [Iter, Inserted] = VMAs.emplace(Top, VMAEntry {.Resource = Current->Resource,
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+index 0f45cf6..92879e6 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/ThreadManager.h
+@@ -80,6 +80,9 @@ struct ThreadStateObject : public FEXCore::Allocator::FEXAllocOperators {
+ 
+     uint64_t PendingSignals {};
+ 
++    // The host's stack pointer between blocks, inside of a guest's signal handler. Otherwise zero: see ReturningStackLocation.
++    uint64_t DispatcherSP {};
++
+     // Queue of thread local signal frames that have been deferred.
+     // Async signals aren't guaranteed to be delivered in any particular order, but FEX treats them as FILO.
+     fextl::vector<DeferredSignalState> DeferredSignalFrames;
