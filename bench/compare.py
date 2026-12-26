@@ -25,6 +25,8 @@ PYTHON = "python@sha256:2dafa4c95926379dcc636436837cce19e084c7c42cf65f141e011529
 NODE = "node@sha256:b68355f52e69a1401b0dfa53f8655f4fe906cf92729e6a5a4b25966de109c975"  # for amd64 only
 AMD64 = "--platform", "linux/amd64"
 
+MOUNT = HERE.parent / "out/bench.noindex"  # Spotlight would index it between the tests
+
 COMPOSE = f"""
 services:
   web:
@@ -79,14 +81,30 @@ def compose(engine):
 
 
 def files(engine):
-    mount = HERE.parent / "out/bench.noindex"  # Spotlight would index it between the tests
-    mount.mkdir(parents=True, exist_ok=True)
-    for where, volume in ("a folder of the Mac", f"{mount}:/bench"), ("a volume", "/bench"):
+    for where, volume in ("a folder of the Mac", f"{MOUNT}:/bench"), ("a volume", "/bench"):
         out = docker(engine, "run", "--rm", "-v", f"{HERE}/files.sh:/files.sh:ro", "-v", volume, ALPINE,
                      "sh", "/files.sh", "/bench")
         for line in out.splitlines():
             test, ms = line.split()
             note(f"{where}: {test}, ms", engine, float(ms))
+
+
+def article(engine):
+    """Files and a database's first start in the article's own form."""
+    out = docker(engine, "run", "--rm", "-v", f"{HERE}/files.sh:/files.sh:ro", "-v", f"{MOUNT}:/bench", ALPINE,
+                 "sh", "/files.sh", "/bench", "article")
+    for line in out.splitlines():
+        test, ms = line.split()
+        note(f"article: {test}, ms", engine, float(ms))
+    start = time.monotonic()
+    docker(engine, "run", "-d", "--name", "coble-bench", "-e", "POSTGRES_PASSWORD=example", "--health-retries", "60",
+           "--health-cmd", "pg_isready -U postgres", "--health-interval", "1s", POSTGRES)
+    try:
+        while docker(engine, "inspect", "-f", "{{.State.Health.Status}}", "coble-bench").strip() != "healthy":
+            time.sleep(0.2)
+        note("article: PostgreSQL until healthy, ms", engine, (time.monotonic() - start) * 1000)
+    finally:
+        docker(engine, "rm", "-f", "-v", "coble-bench")
 
 
 def python(engine):
@@ -200,7 +218,7 @@ def cold(engine):
     note("cold start until a first container has run, ms", engine, (time.monotonic() - begin) * 1000)
 
 
-TESTS = {t.__name__: t for t in (warm, compose, files, python, amd64, database, network, memory, cold)}
+TESTS = {t.__name__: t for t in (warm, compose, files, article, python, amd64, database, network, memory, cold)}
 parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
 parser.add_argument("tests", nargs="*", help=" ".join(TESTS))
 parser.add_argument("--rounds", type=int, default=5)
@@ -216,6 +234,7 @@ chosen = args.tests or [t for t in TESTS if t not in ("memory", "cold")]
 if unknown := set(chosen) - set(TESTS):
     parser.error(f"no such test: {' '.join(unknown)}")
 
+MOUNT.mkdir(parents=True, exist_ok=True)
 for engine in ENGINES:  # neither downloads nor leftovers count
     docker(engine, "rm", "-f", "coble-bench", check=False)
     for image in {ALPINE, NGINX, REDIS, POSTGRES, PYTHON}:

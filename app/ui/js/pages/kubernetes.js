@@ -9,6 +9,7 @@ import { button, copyable, dialog, el, empty } from "../ui.js";
 import { link, openPort } from "./containers.js";
 
 const NAME = "coble-kubernetes", LABEL = "dev.coble.kubernetes", IMAGE = "rancher/k3s:v1.37.4-k3s1";
+const RECIPE = "2"; // counts up with every change of `recipe` below: a cluster gets it when it is turned on the next time
 // Every pod has a container of this image. Docker looks its name up twice a second for each of them, because the kubelet
 // asks for all containers. That takes longer the more platforms the name stands for, so here it is the one for this Mac.
 const PAUSE = { repo: "rancher/mirrored-pause", tag: "3.10.2" };
@@ -33,7 +34,7 @@ const Binds = [
 ];
 
 const recipe = (address) => ({
-  Image: IMAGE, Labels: { [LABEL]: "1" },
+  Image: IMAGE, Labels: { [LABEL]: RECIPE },
   Cmd: ["server", "--docker", "--node-name", "coble", "--tls-san", address, "--disable", "traefik,metrics-server,gateway-api-crd",
     "--kubelet-arg=serialize-image-pulls=false",
     // What only costs time and memory in a cluster of one node: a cache in front of a database in the same process,
@@ -79,28 +80,40 @@ export const removeCluster = (page) => dialog({
   },
 });
 
+async function images(ui) {
+  const has = (name, id) => act("GET", `/images/${name}/json`).then((i) => !id || i.Id === id, () => false);
+  if (!await has(IMAGE)) await pull(IMAGE, ui);
+  if (await has(`${PAUSE.repo}:${PAUSE.tag}`, PAUSE_ID)) return;
+  await pull(`${PAUSE.repo}@${PAUSE_ID}`, ui);
+  await act("POST", `/images/${PAUSE_ID}/tag${query(PAUSE)}`);
+}
+
 const turnOn = (page) => dialog({
   title: "Kubernetes", text: "Starts a small cluster with one node. It can use every image that is on this Mac.",
   action: "Turn On", now: true,
   async run(_, ui) {
     const { info } = page.app;
-    let id = (await act("GET", `/containers/json${filters({ label: [LABEL] })}&all=1`))[0]?.Id;
-    if (!id) {
-      const has = (name, id) => act("GET", `/images/${name}/json`).then((i) => !id || i.Id === id, () => false);
-      if (!await has(IMAGE)) await pull(IMAGE, ui);
-      if (!await has(`${PAUSE.repo}:${PAUSE.tag}`, PAUSE_ID)) {
-        await pull(`${PAUSE.repo}@${PAUSE_ID}`, ui);
-        await act("POST", `/images/${PAUSE_ID}/tag${query(PAUSE)}`);
-      }
-      id = (await act("POST", `/containers/create?name=${NAME}`, recipe(info.address))).Id;
+    let [cluster] = await act("GET", `/containers/json${filters({ label: [LABEL] })}&all=1`);
+    // All that a cluster knows is in the folders above, so it can move to a new container.
+    const old = cluster && cluster.State !== "running" && cluster.Labels[LABEL] !== RECIPE;
+    const fresh = (!cluster || old) && await images(ui).then(() => true, (e) => {
+      if (!cluster) throw e; // without a network the old container still works
+    });
+    if (fresh) {
+      if (cluster) await act("DELETE", `/containers/${cluster.Id}?v=1`);
+      cluster = await act("POST", `/containers/create?name=${NAME}`, recipe(info.address));
     }
+    const id = cluster.Id;
     ui.progress("Starting the cluster…");
     await act("POST", `/containers/${id}/start`);
+    let known = !fresh;
     for (const from = Date.now(); ; await new Promise((r) => setTimeout(r, 700))) {
       if (ui.signal.aborted) return;
       const { State } = await get(`/containers/${id}/json`);
       if (!State.Running) throw new Error(`k3s stopped with code ${State.ExitCode}. Its log is on the Containers page.`);
-      const items = await list(id, "nodes,serviceaccounts").catch(() => []);
+      // The password of the node was in the old container. With another one it would be a stranger who uses the same name.
+      known ||= await kubectl(id, "delete", "secret", "coble.node-password.k3s", "-n", "kube-system", "--ignore-not-found").then(() => true, () => false);
+      const items = known ? await list(id, "nodes,serviceaccounts").catch(() => []) : [];
       // Without the account no pod can be created, and it comes a moment after the node.
       if (items.some((o) => o.status?.conditions?.some((c) => c.type === "Ready" && c.status === "True"))
         && items.some((o) => o.kind === "ServiceAccount" && o.metadata.namespace === "default")) break;
