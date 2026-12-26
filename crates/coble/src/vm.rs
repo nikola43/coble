@@ -25,8 +25,10 @@ const AGENT: &[u8] = include_bytes!("../../../out/coble-agent");
 /// Memory Linux would set aside at boot: virtio needs no bounce buffers or contiguous areas, and
 /// the hash tables are sized for a server with this much RAM. And pressure statistics, a tenth of
 /// the cost of every process switch: Docker has no use for them (`"kernel_args": "psi=1"` brings
-/// them back).
+/// them back). Programs get their memory in pieces of 16 kB, the Mac's page size, which takes a
+/// quarter of the page faults and no more memory. `2M` is named because all others are off then.
 const SMALL: &str = "swiotlb=noforce cma=0 dhash_entries=131072 ihash_entries=65536 psi=0 \
+                     thp_anon=16K:always;2M:inherit \
                      page_reporting.page_reporting_order=7"; // 512 kB: RECLAIM_BLOCK_SIZE in vendor/krun-devices
 
 pub fn build(cfg: &Config) -> Result<Vmm<'static>> {

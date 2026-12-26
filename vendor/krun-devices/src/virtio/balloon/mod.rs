@@ -1,3 +1,5 @@
+// Changed for Coble: see patches/krun-devices.patch.
+
 mod device;
 mod event_handler;
 #[cfg(target_os = "linux")]

@@ -1,0 +1,25 @@
+--- a/src/libcrun/error.c
++++ b/src/libcrun/error.c
+@@ -459,6 +459,7 @@
+       cleanup_free char *tmp = NULL;
+ 
+       xasprintf (&tmp, "%s: %s", msg, strerror (errno_));
++      tmp[strlen (msg) + 2] |= 0x20; /* Docker looks for "no such file" and "permission denied", as Go writes them */
+       json_gen_string (gen, tmp, strlen (tmp));
+     }
+ 
+--- a/src/libcrun/utils.c
++++ b/src/libcrun/utils.c
+@@ -2381,10 +2381,10 @@
+   switch (last_error)
+     {
+     case CHECK_ACCESS_NOT_EXECUTABLE:
+-      return crun_make_error (err, EPERM, "the path `%s` exists but it is not executable", executable_path);
++      return crun_make_error (err, EACCES, "the path `%s` exists but it is not executable", executable_path);
+ 
+     case CHECK_ACCESS_NOT_REGULAR:
+-      return crun_make_error (err, EPERM, "the path `%s` is not a regular file", executable_path);
++      return crun_make_error (err, EACCES, "the path `%s` is not a regular file", executable_path);
+ 
+     default:
+       errno = -last_error;

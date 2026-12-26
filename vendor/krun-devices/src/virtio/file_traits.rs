@@ -1,6 +1,7 @@
 // Copyright 2018 The Chromium OS Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
+// Changed for Coble: see patches/krun-devices.patch.
 
 use std::fs::File;
 use std::io::{Error, ErrorKind, Result};
@@ -619,7 +620,12 @@ impl FileReadWriteAtVolatile for DiskProperties {
             .len()
             .try_into()
             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
-        self.file.write().unwrap().writev(iovec, offset)?;
+        if self.direct().is_some() {
+            // Writes to a raw image move nothing else, so they can go on side by side.
+            self.file.read().unwrap().writev(iovec, offset)?;
+        } else {
+            self.file.write().unwrap().writev(iovec, offset)?;
+        }
         Ok(full_length)
     }
 }

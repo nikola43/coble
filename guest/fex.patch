@@ -18,13 +18,19 @@ Correctness:
 - Every program had /proc open and saw that in its own list of open files. Chrome ends when it finds an
   open folder there.
 
+Security:
+- A setuid program takes no orders from whoever starts it: variables named FEX_... are ignored and removed
+  then. With them, any user of a container could have a file written as root, or another program run in
+  the place of the setuid one.
+- No library is exchanged for another because a file in the home folder says so.
+
 Containers:
 - No FEXServer, and no settings folder. The search for settings created ~/.config/fex-emu, which
   ended up in every image built for amd64.
 
 Speed:
-- Translation stops exploring branches after 100 instructions. Node starts in half the time, and
-  computing keeps its speed.
+- Translation stops exploring branches after 40 instructions. Node starts in less than half the time,
+  gzip and gcc need a sixth less, and computing keeps its speed.
 - The 32-bit allocator unmaps a range with one call instead of one for each page, the 64-bit one
   marks pages a word at a time, and its lists no longer take a 2 MB page in every process.
 
@@ -147,7 +153,7 @@ index 1fb812a..10defc4 100644
      ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 94e4ac5..7d6ed0f 100644
+index 94e4ac5..9260f82 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
 @@ -1541,6 +1541,14 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
@@ -189,7 +195,7 @@ index 94e4ac5..7d6ed0f 100644
      EntryBlock = false;
  
 +    // Enough for a hot loop. What lies behind further branches is translated when it runs.
-+    FinalInstruction |= TotalInstructions >= 100;
++    FinalInstruction |= TotalInstructions >= 40;
 +
      if (Pausing && !BlocksToDecode.empty() && !FinalInstruction) {
        Paused = true;
@@ -500,15 +506,15 @@ index c705cda..fb2cc46 100644
        if (Remaining) {
          // If we found at least one Element hole then track that
 diff --git a/Source/Common/Config.cpp b/Source/Common/Config.cpp
-index 48dfef6..8d341cf 100644
+index 48dfef6..e454fbd 100644
 --- a/Source/Common/Config.cpp
 +++ b/Source/Common/Config.cpp
-@@ -485,51 +485,8 @@ ApplicationNames GetApplicationNames(const fextl::vector<fextl::string>& Args, b
+@@ -485,51 +485,7 @@ ApplicationNames GetApplicationNames(const fextl::vector<fextl::string>& Args, b
  }
  
  void LoadConfig(fextl::string ProgramName, char** const envp, const PortableInformation& PortableInfo) {
 -  const bool IsPortable = PortableInfo.IsPortable;
-   FEX::Config::InitializeConfigs(PortableInfo);
+-  FEX::Config::InitializeConfigs(PortableInfo);
    FEXCore::Config::Initialize();
 -  if (!IsPortable) {
 -    FEXCore::Config::AddLayer(CreateGlobalMainLayer());
@@ -575,10 +581,31 @@ index 5850c83..87c1582 100644
  
      for (const auto& Header : Elf.phdrs) {
 diff --git a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
-index dd2c183..181ac3a 100644
+index dd2c183..fdf9675 100644
 --- a/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
 +++ b/Source/Tools/FEXInterpreter/FEXInterpreter.cpp
-@@ -444,13 +444,6 @@ int main(int argc, char** argv, char** const envp) {
+@@ -393,6 +393,20 @@ int main(int argc, char** argv, char** const envp) {
+   auto SBRKPointer = FEX::SBRKAllocations::DisableSBRKAllocations();
+   FEXCore::Allocator::GLIBCScopedFault GLIBFaultScope;
+ 
++  // A setuid program takes no orders from the environment of whoever starts it.
++  if (getauxval(AT_SECURE)) {
++    if (getenv("FEX_SECCOMPFD")) {
++      return 1; // The filters may be forged, and it should not run without them if they are not.
++    }
++    auto Keep = envp;
++    for (auto Variable = envp; *Variable; ++Variable) {
++      if (!std::string_view {*Variable}.starts_with("FEX_")) {
++        *Keep++ = *Variable;
++      }
++    }
++    *Keep = nullptr;
++  }
++
+   const bool ExecutedWithFD = getauxval(AT_EXECFD) != 0;
+   const auto PortableInfo = FEX::ReadPortabilityInformation();
+   const bool InterpreterInstalled = QueryInterpreterInstalled(ExecutedWithFD, PortableInfo);
+@@ -444,13 +458,6 @@ int main(int argc, char** argv, char** const envp) {
      }
    }
  
@@ -613,22 +640,304 @@ index 02bb6bf..e78e971 100644
  
    // Guest state
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
-index 7172460..9552311 100644
+index 7172460..ff0d997 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
 +++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.cpp
-@@ -338,6 +338,11 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
+@@ -50,186 +50,8 @@ bool FileManager::RootFSPathExists(const char* Filepath) const {
+   return FHU::Filesystem::ExistsAt(RootFSFD, Filepath + 1);
+ }
+ 
+-void FileManager::LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global) {
+-  auto ThunkDBPath = FEXCore::Config::GetConfigDirectory(Global) + "ThunksDB.json";
+-  fextl::vector<char> FileData;
+-  if (FEXCore::FileLoading::LoadFile(FileData, ThunkDBPath)) {
+-
+-    // If the thunksDB file exists then we need to check if the rootfs supports multi-arch or not.
+-    const bool RootFSIsMultiarch = RootFSPathExists("/usr/lib/x86_64-linux-gnu/") || RootFSPathExists("/usr/lib/i386-linux-gnu/");
+-
+-    fextl::vector<fextl::string> PathPrefixes {};
+-    if (RootFSIsMultiarch) {
+-      // Multi-arch debian distros have a fairly complex arrangement of filepaths.
+-      // These fractal out to the combination of library prefixes with arch suffixes.
+-      constexpr static std::array<std::string_view, 4> LibPrefixes = {
+-        "/usr/lib",
+-        "/usr/local/lib",
+-        "/lib",
+-        "/usr/lib/pressure-vessel/overrides/lib",
+-      };
+-
+-      // We only need to generate 32-bit or 64-bit depending on the operating mode.
+-      const auto ArchPrefix = Is64BitMode() ? "x86_64-linux-gnu" : "i386-linux-gnu";
+-
+-      for (auto Prefix : LibPrefixes) {
+-        PathPrefixes.emplace_back(fextl::fmt::format("{}/{}", Prefix, ArchPrefix));
+-      }
+-    } else {
+-      // Non multi-arch supporting distros like Fedora and Debian have a much more simple layout.
+-      // lib/ folders refer to 32-bit library folders.
+-      // li64/ folders refer to 64-bit library folders.
+-      constexpr static std::array<std::string_view, 4> LibPrefixes = {
+-        "/usr",
+-        "/usr/local",
+-        "", // root, the '/' will be appended in the next step.
+-        "/usr/lib/pressure-vessel/overrides",
+-      };
+-
+-      // We only need to generate 32-bit or 64-bit depending on the operating mode.
+-      const auto ArchPrefix = Is64BitMode() ? "lib64" : "lib";
+-
+-      for (auto Prefix : LibPrefixes) {
+-        PathPrefixes.emplace_back(fextl::fmt::format("{}/{}", Prefix, ArchPrefix));
+-      }
+-    }
+-
+-#ifdef FEX_STEAM_SUPPORT
+-    // Always add pressure-vessel libraries.
+-    const auto ArchPrefix = Is64BitMode() ? "x86_64-linux-gnu" : "i386-linux-gnu";
+-    PathPrefixes.emplace_back(fextl::fmt::format("/run/gfx/main/usr/lib/{}", ArchPrefix));
+-    if (!RootFSIsMultiarch) {
+-      PathPrefixes.emplace_back(fextl::fmt::format("/usr/lib/pressure-vessel/overrides/lib/{}", ArchPrefix));
+-    }
+-#endif
+-
+-    FEX::JSON::JsonAllocator Pool {};
+-    const json_t* json = FEX::JSON::CreateJSON(FileData, Pool);
+-
+-    if (!json) {
+-      ERROR_AND_DIE_FMT("Failed to parse JSON from ThunkDB file '{}' - invalid JSON format", ThunkDBPath);
+-    }
+-
+-    const json_t* DB = json_getProperty(json, "DB");
+-    if (!DB || JSON_OBJ != json_getType(DB)) {
+-      return;
+-    }
+-
+-    auto HomeDirectory = FEX::Config::GetHomeDirectory();
+-
+-    for (const json_t* Library = json_getChild(DB); Library != nullptr; Library = json_getSibling(Library)) {
+-      // Get the user defined name for the library
+-      const char* LibraryName = json_getName(Library);
+-      auto DBObject = ThunkDB.insert_or_assign(LibraryName, ThunkDBObject {}).first;
+-
+-      // Walk the libraries items to get the data
+-      for (const json_t* LibraryItem = json_getChild(Library); LibraryItem != nullptr; LibraryItem = json_getSibling(LibraryItem)) {
+-        std::string_view ItemName = json_getName(LibraryItem);
+-
+-        if (ItemName == "Library") {
+-          // "Library": "libGL-guest.so"
+-          DBObject->second.LibraryName = json_getValue(LibraryItem);
+-        } else if (ItemName == "Depends") {
+-          jsonType_t PropertyType = json_getType(LibraryItem);
+-          if (PropertyType == JSON_TEXT) {
+-            DBObject->second.Depends.emplace(json_getValue(LibraryItem));
+-          } else if (PropertyType == JSON_ARRAY) {
+-            for (const json_t* Depend = json_getChild(LibraryItem); Depend != nullptr; Depend = json_getSibling(Depend)) {
+-              DBObject->second.Depends.emplace(json_getValue(Depend));
+-            }
+-          }
+-        } else if (ItemName == "Overlay") {
+-          auto AddWithReplacement = [HomeDirectory, &PathPrefixes](ThunkDBObject& DBObject, std::string_view LibraryItem) {
+-            // Walk through template string and fill in prefixes from right to left
+-
+-            using namespace std::string_view_literals;
+-            const std::pair PrefixHome {"@HOME@"sv, LibraryItem.find("@HOME@")};
+-            const std::pair PrefixLib {"@PREFIX_LIB@"sv, LibraryItem.find("@PREFIX_LIB@")};
+-
+-            fextl::string::size_type PrefixPositions[] = {
+-              PrefixHome.second,
+-              PrefixLib.second,
+-            };
+-            // Sort offsets in descending order to enable safe in-place replacement
+-            std::sort(std::begin(PrefixPositions), std::end(PrefixPositions), std::greater<> {});
+-
+-            for (const auto& LibPrefix : PathPrefixes) {
+-              fextl::string Replacement(LibraryItem);
+-              for (auto PrefixPos : PrefixPositions) {
+-                if (PrefixPos == fextl::string::npos) {
+-                  continue;
+-                } else if (PrefixPos == PrefixHome.second) {
+-                  Replacement.replace(PrefixPos, PrefixHome.first.size(), HomeDirectory);
+-                } else if (PrefixPos == PrefixLib.second) {
+-                  Replacement.replace(PrefixPos, PrefixLib.first.size(), LibPrefix);
+-                }
+-              }
+-              DBObject.Overlays.emplace_back(std::move(Replacement));
+-
+-              if (PrefixLib.second == fextl::string::npos) {
+-                // Don't repeat for other LibPrefixes entries if the prefix wasn't used
+-                break;
+-              }
+-            }
+-          };
+-
+-          jsonType_t PropertyType = json_getType(LibraryItem);
+-          if (PropertyType == JSON_TEXT) {
+-            AddWithReplacement(DBObject->second, json_getValue(LibraryItem));
+-          } else if (PropertyType == JSON_ARRAY) {
+-            for (const json_t* Overlay = json_getChild(LibraryItem); Overlay != nullptr; Overlay = json_getSibling(Overlay)) {
+-              AddWithReplacement(DBObject->second, json_getValue(Overlay));
+-            }
+-          }
+-        }
+-      }
+-    }
+-  }
+-}
+-
+ FileManager::FileManager(FEXCore::Context::Context* ctx)
+   : EmuFD {ctx} {
+-  const auto& ThunkConfigFile = ThunkConfig();
+-
+-  // We try to load ThunksDB from:
+-  // - FEX global config
+-  // - FEX user config
+-  // - Defined ThunksConfig option
+-  // - Steam AppConfig Global
+-  // - AppConfig Global
+-  // - Steam AppConfig Local
+-  // - AppConfig Local
+-  // - AppConfig override
+-  // This doesn't support the classic thunks interface.
+-
+-  const auto& AppName = AppConfigName();
+-  fextl::vector<fextl::string> ConfigPaths {
+-    FEXCore::Config::GetConfigFileLocation(true),
+-    FEXCore::Config::GetConfigFileLocation(false),
+-    ThunkConfigFile,
+-  };
+-
+-  auto SteamID = getenv("SteamAppId");
+-  if (SteamID) {
+-    // If a SteamID exists then let's search for Steam application configs as well.
+-    // We want to key off both the SteamAppId number /and/ the executable since we may not want to thunk all binaries.
+-    fextl::string SteamAppName = fextl::fmt::format("Steam_{}_{}", SteamID, AppName);
+-
+-    // Steam application configs interleaved with non-steam for priority sorting.
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(SteamAppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(SteamAppName, false));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, false));
+-  } else {
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, true));
+-    ConfigPaths.emplace_back(FEXCore::Config::GetApplicationConfig(AppName, false));
+-  }
+-
+-  const char* AppConfig = getenv("FEX_APP_CONFIG");
+-  if (AppConfig) {
+-    ConfigPaths.emplace_back(AppConfig);
+-  }
+-
+   if (!LDPath().empty()) {
+     RootFSFD = open(LDPath().c_str(), O_DIRECTORY | O_PATH | O_CLOEXEC);
+     if (RootFSFD == -1) {
+@@ -239,103 +61,9 @@ FileManager::FileManager(FEXCore::Context::Context* ctx)
      }
    }
  
+-  fextl::unordered_map<fextl::string, ThunkDBObject> ThunkDB;
+-  LoadThunkDatabase(ThunkDB, true);
+-  LoadThunkDatabase(ThunkDB, false);
+-
+-  for (const auto& Path : ConfigPaths) {
+-    fextl::vector<char> FileData;
+-    if (FEXCore::FileLoading::LoadFile(FileData, Path)) {
+-      FEX::JSON::JsonAllocator Pool {};
+-
+-      // If a thunks DB property exists then we pull in data from the thunks database
+-      const json_t* json = FEX::JSON::CreateJSON(FileData, Pool);
+-      if (!json) {
+-        continue;
+-      }
+-
+-      const json_t* ThunksDB = json_getProperty(json, "ThunksDB");
+-      if (!ThunksDB) {
+-        continue;
+-      }
+-
+-      for (const json_t* Item = json_getChild(ThunksDB); Item != nullptr; Item = json_getSibling(Item)) {
+-        const char* LibraryName = json_getName(Item);
+-        bool LibraryEnabled = json_getInteger(Item) != 0;
+-        // If the library is enabled then find it in the DB
+-        auto DBObject = ThunkDB.find(LibraryName);
+-        if (DBObject != ThunkDB.end()) {
+-          DBObject->second.Enabled = LibraryEnabled;
+-        }
+-      }
+-    }
+-  }
+-
+-  // Now that we loaded the thunks object, walk through and ensure dependencies are enabled as well
+-  auto ThunkGuestPath = ThunkGuestLibs();
+-  while (ThunkGuestPath.ends_with('/')) {
+-    ThunkGuestPath.pop_back();
+-  }
+-  if (!Is64BitMode()) {
+-    ThunkGuestPath += "_32";
+-  }
+-  for (const auto& DBObject : ThunkDB) {
+-    if (!DBObject.second.Enabled) {
+-      continue;
+-    }
+-
+-    // Recursively add paths for this thunk library and its dependencies to ThunkOverlays.
+-    // Using a local struct for this is slightly less ugly than using self-capturing lambdas
+-    struct {
+-      decltype(FileManager::ThunkOverlays)& ThunkOverlays;
+-      decltype(ThunkDB)& DB;
+-      const fextl::string& ThunkGuestPath;
+-      bool Is64BitMode;
+-
+-      void SetupOverlay(const ThunkDBObject& DBDepend) {
+-        auto ThunkPath = fextl::fmt::format("{}/{}", ThunkGuestPath, DBDepend.LibraryName);
+-        if (!FHU::Filesystem::Exists(ThunkPath)) {
+-          if (!Is64BitMode) {
+-            // Guest libraries not existing is expected since not all libraries are thunked on 32-bit
+-            return;
+-          }
+-          ERROR_AND_DIE_FMT("Requested thunking via guest library \"{}\" that does not exist", ThunkPath);
+-        }
+-
+-        for (const auto& Overlay : DBDepend.Overlays) {
+-          // Direct full path in guest RootFS to our overlay file
+-          ThunkOverlays.emplace(Overlay, ThunkPath);
+-        }
+-      };
+-
+-      void InsertDependencies(const fextl::unordered_set<fextl::string>& Depends) {
+-        for (const auto& Depend : Depends) {
+-          auto& DBDepend = DB.at(Depend);
+-          if (DBDepend.Enabled) {
+-            continue;
+-          }
+-
+-          SetupOverlay(DBDepend);
+-
+-          // Mark enabled and recurse into dependencies
+-          DBDepend.Enabled = true;
+-          InsertDependencies(DBDepend.Depends);
+-        }
+-      };
+-    } DBObjectHandler {ThunkOverlays, ThunkDB, ThunkGuestPath, Is64BitMode()};
+-
+-    DBObjectHandler.SetupOverlay(DBObject.second);
+-    DBObjectHandler.InsertDependencies(DBObject.second.Depends);
+-  }
+-
+-  if (false) {
+-    // Useful for debugging
+-    if (ThunkOverlays.size()) {
+-      LogMan::Msg::IFmt("Thunk Overlays:");
+-      for (const auto& [Overlay, ThunkPath] : ThunkOverlays) {
+-        LogMan::Msg::IFmt("\t{} -> {}", Overlay, ThunkPath);
+-      }
+-    }
 +  if (RootFSFD == AT_FDCWD) {
 +    UpdatePID(::getpid()); // There is no file of our own to hide in /proc/self/fd.
 +    return;
-+  }
-+
+   }
+ 
    // Keep an fd open for /proc, to bypass chroot-style sandboxes
-   ProcFD = open("/proc", O_RDONLY | O_CLOEXEC);
-   if (ProcFD != -1) {
-@@ -1272,6 +1277,9 @@ uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_f
+@@ -1272,6 +1000,9 @@ uint64_t FileManager::RemovexattrAt(int dfd, const char* pathname, uint32_t at_f
  
  void FileManager::UpdatePID(uint32_t PID) {
    CurrentPID = PID;
@@ -638,6 +947,18 @@ index 7172460..9552311 100644
  
    // Track the inode of /proc/self/fd/<RootFSFD>, to be able to hide it
    auto FDpath = fextl::fmt::format("self/fd/{}", RootFSFD);
+diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
+index b11f096..c66ac8c 100644
+--- a/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
++++ b/Source/Tools/LinuxEmulation/LinuxSyscalls/FileManagement.h
+@@ -175,7 +175,6 @@ private:
+     fextl::vector<fextl::string> Overlays;
+     bool Enabled {};
+   };
+-  void LoadThunkDatabase(fextl::unordered_map<fextl::string, ThunkDBObject>& ThunkDB, bool Global);
+   FEX::EmulatedFile::EmulatedFDManager EmuFD;
+ 
+   fextl::map<fextl::string, fextl::string, std::less<>> ThunkOverlays;
 diff --git a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp b/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp
 index 60b0ef1..cb7b102 100644
 --- a/Source/Tools/LinuxEmulation/LinuxSyscalls/LinuxAllocator.cpp

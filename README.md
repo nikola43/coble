@@ -298,7 +298,8 @@ Coble is under the [Apache License 2.0](LICENSE). It contains or builds on:
 | [libkrun](https://github.com/libkrun/libkrun) 2.0, partly changed | Apache-2.0, parts BSD-3-Clause | `vendor/`, with the changes in `patches/` |
 | Linux 7.3, changed | GPL-2.0 | `guest/kernel.patch`, `guest/kernel.config` |
 | [FEX](https://github.com/FEX-Emu/FEX), changed | MIT, linked with glibc (LGPL-2.1) | `guest/fex.patch` |
-| Docker Engine, containerd, runc | Apache-2.0 | unchanged packages of Alpine Linux |
+| [crun](https://github.com/containers/crun), changed | GPL-2.0, its library and libseccomp LGPL-2.1 | `guest/crun.patch` |
+| Docker Engine, containerd | Apache-2.0 | unchanged packages of Alpine Linux |
 | Alpine Linux, QEMU, e2fsprogs and others | various, among them GPL-2.0 and GPL-3.0 | unchanged packages |
 
 If you pass on a built Coble, the GPL and LGPL parts oblige you to offer their source code too:

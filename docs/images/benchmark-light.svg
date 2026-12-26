@@ -4,7 +4,7 @@
 <text x="250" y="20" fill="#59636e">shorter is better</text>
 <text x="846" y="20" text-anchor="end" fill="#59636e">Coble / OrbStack</text>
 <path d="M250 30V420" stroke="#d1d9e0"/>
-<path d="M487.4 30V420" stroke="#59636e" stroke-width="1.5" stroke-dasharray="2 4"/>
+<path d="M487.4 30v11M487.4 41v34M487.4 75v34M487.4 143v34M487.4 211v34M487.4 245v34M487.4 279v34M487.4 313v34M487.4 381v34" stroke="#59636e" stroke-width="1.5" stroke-dasharray="2 4"/>
 <text x="236" y="63" text-anchor="end" fill="#1f2328">Compose: web, cache and database</text>
 <path d="M250 50h152.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-152.3z" fill="#0a7a81"/>
 <text x="415.3" y="63" fill="#1f2328" font-weight="600">66 %</text>

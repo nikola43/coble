@@ -29,12 +29,14 @@ test: agent
 test-engine: export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER = docker run --rm -v $(CURDIR):$(CURDIR):ro alpine:3.25
 test-engine:                 ## Everything that needs the running engine
 	cargo test -p coble-agent --target $(GUEST)
+	test/runtime.sh
 	test/names.sh
 	test/mounts.sh
 	python3 test/ports.py
 	python3 test/listing.py
 	python3 test/bothsides.py 20
 	python3 test/events.py
+	python3 test/kubelet.py
 	python3 test/memory.py 20
 	test/disks.sh
 	test/modules.sh

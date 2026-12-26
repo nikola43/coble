@@ -3,7 +3,12 @@
 //! Folders whose changes the embedder follows, for example with FSEvents, and passes on to the
 //! guest. The guest may then keep what it learned below them for much longer.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::ffi::{CStr, OsStr};
+use std::fs::File;
+use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, Weak};
 use std::time::Duration;
@@ -13,19 +18,20 @@ use super::passthrough::{InodeAltKey, Inodes};
 /// Cache time below a watched folder. It bounds how long a change nobody reported goes unnoticed.
 pub(super) const LONG: Duration = Duration::from_secs(60);
 
-static ROOTS: RwLock<BTreeSet<(i32, u64)>> = RwLock::new(BTreeSet::new());
+static ROOTS: RwLock<BTreeMap<(i32, u64), PathBuf>> = RwLock::new(BTreeMap::new());
 static SHARES: RwLock<Vec<Weak<Inodes>>> = RwLock::new(Vec::new());
 static CHANGES: AtomicU64 = AtomicU64::new(0);
 
-/// Replaces the watched folders, given as (device, inode). Start watching a folder before adding
-/// it here. After removing one, make the guest drop its caches: they may still be long-lived.
-pub fn set_roots(roots: BTreeSet<(i32, u64)>) {
+/// Replaces the watched folders, given as (device, inode) and real path. Start watching a folder
+/// before adding it here. After removing one, make the guest drop its caches: they may still be
+/// long-lived.
+pub fn set_roots(roots: BTreeMap<(i32, u64), PathBuf>) {
     let mut current = ROOTS.write().unwrap();
-    let removed = !current.is_subset(&roots);
+    let removed = !current.keys().all(|root| roots.contains_key(root));
     *current = roots;
     for inodes in SHARES.read().unwrap().iter().filter_map(Weak::upgrade) {
         for data in inodes.read().unwrap().values() {
-            if current.contains(&(data.dev, data.ino)) {
+            if current.contains_key(&(data.dev, data.ino)) {
                 data.watched.store(true, Ordering::Relaxed);
             } else if removed {
                 // Lookups from a remaining root set it again on their way down.
@@ -50,9 +56,56 @@ pub(super) fn changes() -> u64 {
 }
 
 pub(super) fn is_root(dev: i32, ino: u64) -> bool {
-    ROOTS.read().unwrap().contains(&(dev, ino))
+    ROOTS.read().unwrap().contains_key(&(dev, ino))
+}
+
+/// Whether an open folder is below a root. A container can enter its working directory before that
+/// is watched, and nobody looks the directory up again as long as something runs in it.
+pub(super) fn is_below_root(dev: i32, folder: &File) -> bool {
+    let roots = ROOTS.read().unwrap();
+    let mut roots = roots.iter().filter(|((d, _), _)| *d == dev).peekable();
+    if roots.peek().is_none() {
+        return false;
+    }
+    let mut path = [0u8; libc::PATH_MAX as usize];
+    // Safe because the call writes at most PATH_MAX bytes, and the buffer lives longer.
+    let res = unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
+    let Ok(path) = CStr::from_bytes_until_nul(&path) else {
+        return false;
+    };
+    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+    res == 0 && roots.any(|(_, root)| path.starts_with(root))
 }
 
 pub(super) fn add_share(inodes: Weak<Inodes>) {
     SHARES.write().unwrap().push(inodes);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+
+    #[test]
+    fn knows_folders_below_a_root_by_their_path() {
+        let parent = std::env::temp_dir().join(format!("krun-roots-{}", std::process::id()));
+        fs::create_dir_all(parent.join("root/a/b")).unwrap();
+        fs::create_dir_all(parent.join("root2")).unwrap();
+        let root = fs::canonicalize(parent.join("root")).unwrap();
+        let st = fs::metadata(&root).unwrap();
+        let dev = st.dev() as i32;
+        let below = |name: &str| is_below_root(dev, &File::open(parent.join(name)).unwrap());
+
+        assert!(!below("root/a"));
+        set_roots(BTreeMap::from([((dev, st.ino()), root)]));
+        assert!(below("root") && below("root/a") && below("root/a/b"));
+        assert!(!below("root2") && !below(""));
+        assert!(!is_below_root(
+            dev + 1,
+            &File::open(parent.join("root/a")).unwrap()
+        ));
+        set_roots(BTreeMap::new());
+        fs::remove_dir_all(&parent).unwrap();
+    }
 }

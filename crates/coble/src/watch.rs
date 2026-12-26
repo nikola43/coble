@@ -87,9 +87,12 @@ impl Watcher {
             }
         }
         // The file server relies on a stream only after it started, and no longer when it ends.
-        let id = |p: &PathBuf| fs::metadata(p).ok().map(|m| (m.dev() as i32, m.ino()));
+        let known = |p: &PathBuf| {
+            let m = fs::metadata(p).ok()?;
+            Some(((m.dev() as i32, m.ino()), p.clone()))
+        };
         let watched = self.0.keys().filter(|root| roots.contains(*root));
-        set_roots(watched.filter_map(id).collect());
+        set_roots(watched.filter_map(known).collect());
         let before = self.0.len();
         self.0.retain(|root, _| roots.contains(root));
         if self.0.len() < before {

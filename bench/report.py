@@ -69,8 +69,10 @@ def chart(theme):
             f'<text x="{x(p) + 9:.1f}" y="{y + 5}" fill="{c["ink"]}" font-weight="600">{p:.0f} %</text>',
             f'<text x="846" y="{y + 5}" text-anchor="end" fill="{c["dim"]}" style="font-variant-numeric:tabular-nums">{number(median(key, "coble"), key)} / {number(median(key, "orbstack"), key)} {unit}</text>',
         ]
-    # The line lies behind the numbers: it stops where one of them would cross it.
-    out.insert(5, f'<path d="M{x(100):.1f} 30V{end - 12}" stroke="{c["dim"]}" stroke-width="1.5" stroke-dasharray="2 4"/>')
+    # The line has a gap where the number of a bar would lie on it.
+    free = [i for i, (_, key, _) in enumerate(CHART) if not x(share(key)) < x(100) < x(share(key)) + 50]
+    line = "".join(f"M{x(100):.1f} {top + row * i - row / 2:.0f}v{row}" for i in free)
+    out.insert(5, f'<path d="M{x(100):.1f} 30v{top - row / 2 - 30:.0f}{line}" stroke="{c["dim"]}" stroke-width="1.5" stroke-dasharray="2 4"/>')
     out.insert(5, f'<path d="M{left} 30V{end - 12}" stroke="{c["line"]}"/>')
     return "\n".join(out + ["</svg>\n"])
 

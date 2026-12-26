@@ -1464,7 +1464,11 @@ impl PassthroughFs {
         if flags & libc::O_TRUNC != 0 {
             data.touch();
         }
-        let watched = data.watched.load(Ordering::Relaxed);
+        let mut watched = data.watched.load(Ordering::Relaxed);
+        if directory && !watched && watch::is_below_root(data.dev, &file.read().unwrap()) {
+            data.watched.store(true, Ordering::Relaxed);
+            watched = true;
+        }
         // Listing a directory again is much cheaper than asking for each file in it.
         let recent = |at: &Instant| at.elapsed() < self.cfg.attr_timeout;
         let st = host_stat(&file.read().unwrap());

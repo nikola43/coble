@@ -1,3 +1,5 @@
+// Changed for Coble: see patches/krun-devices.patch.
+
 use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::thread;

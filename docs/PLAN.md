@@ -132,12 +132,31 @@ All **[tested]** on the development Mac.
 | Accounting that no command of Docker shows | Off (`psi`, kernel memory per container, some statistics) | 3 to 10 % on small requests |
 | The kernel offered its clock in a form that musl before 1.2.6 cannot find: Alpine up to 3.23, most static Rust programs | It offers the older form too | Reading the clock takes such a program 20 ns instead of 200. Redis with one client: 6 % more requests |
 | Kubernetes on one node had a cache in front of a database in the same process, a tunnel to the kubelet next door and a second way to install charts. Docker looked up the name of each pod's helper image through eight platforms, twice a second | They are off, and the name stands for one platform | Processor at rest with four pods: 16 % of a core instead of 19 |
-| FEX translated every branch it could see before a program ran | It stops looking after 100 instructions | Node for amd64 starts in half the time |
+| FEX translated every branch it could see before a program ran | It stops looking after 40 instructions | Node for amd64 starts in less than half the time, gzip and gcc need a sixth less |
+| Docker starts each container and each `exec` through runc, and a Go program needs a while to get going | crun, which does the same in C, as one static file. Three of its messages were changed to the ones Docker looks for | `docker run`: 122 ms instead of 141. `docker exec`: 28 instead of 40 |
+| Data on its way to the disk went through the Mac's own cache first, so the Mac held it twice and wrote it later | From 64 KB on it goes past that cache, straight out of guest memory, on two to eight threads | 1 GB into a volume, safely on the disk: 0.39 s instead of 0.79 |
+| Programs got their memory in pages of 4 KB | Pieces of 16 KB, the size of the Mac's own pages | A quarter of the page faults, no more memory |
+| With Kubernetes on, the memory given back after a minute's rest returned at once: each missing page of a program brought up to 8 MB around it along | At rest only 16 KB around it are read. When work begins, it is 8 MB again, because programs start twice as fast with it. What returned nevertheless is not given back again | A cluster at rest with one nginx: 790 MB instead of 1,080, and a quarter less energy |
+| Docker's own programs lay in the image in packed blocks of 64 KB, and running them kept 64 KB for each page in use | Blocks of 16 KB | 11 MB less, for 2 MB more on the disk |
+| Removing a container's network makes the kernel wait twice until every processor has passed a safe point, and it first looked after 3 ms | It looks at once | `docker rm -f` of a running container: 50 ms instead of 67 |
+| Linux keeps what it knows about a folder of the Mac only while the Mac reports changes to it. The working folder of a container was entered before that began, and stayed unknown | It is recognised by its path later on | Looking at 20,000 files there a second time: 20 ms instead of 60 |
+| The kubelet asks Docker for all containers and images several times a second, and Docker works out the answer each time | The agent repeats Docker's last answer until Docker reports a change | Processor at rest with a cluster: 10 % of a core instead of 26, with the two rows above |
 
 Tried and dropped, because it gained nothing: Clang with link-time optimisation, a kernel built with
-recorded profiles, 16 KB pages, giving programs memory in pieces of 16 or 64 KB, adding memory while
-running, polling while idle, fewer virtual processors, OrbStack's boot arguments, larger blocks in the
+recorded profiles, a kernel with 16 KB pages throughout, adding memory while running, polling while idle,
+fewer virtual processors, switching some of them off at rest, packing work onto few of them, later timers,
+answering small disk reads on the processor's own thread, telling Linux that its disk is an SSD, recorded profiles
+for FEX, OrbStack's boot arguments, larger blocks in the
 kernel's own page tables (`rodata=noalias`: 17 % more for PostgreSQL with 16 clients, 3 to 6 % less elsewhere).
+
+**Measuring energy** needs an engine that launchd started, as it does for the installed app. macOS places
+threads by the group their process belongs to: started from a terminal, the engine shares the terminal's
+group, runs on the fast cores and uses five times as much.
+
+**A hole that was closed:** the translator of a setuid program runs with root's rights, and both FEX and QEMU take
+orders from variables that whoever starts the program can set. In a container for amd64, any user could have a file
+written as root, and with FEX run any other program as root. In Coble neither of them listens to such variables
+(`guest/fex.patch`, `guest/Dockerfile`, test in `test/amd64.sh`).
 
 **A trade-off:** the kernel does not use pointer authentication, and neither does OrbStack's. Changing
 the keys takes 32 ns at every system call, a fifth of the small ones; without it Redis answers 5 to

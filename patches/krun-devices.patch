@@ -1,6 +1,12 @@
 --- krun-devices/src/virtio/balloon/macos.rs
 +++ krun-devices/src/virtio/balloon/macos.rs
-@@ -5,12 +5,12 @@
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use std::ops::Range;
+ use std::os::fd::{AsRawFd, RawFd};
+ use std::thread;
+@@ -5,12 +7,12 @@
  use crossbeam_channel::{Receiver, Sender, unbounded};
  use utils::epoll::{EpollEvent, EventSet};
  use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
@@ -15,7 +21,7 @@
  use crate::virtio::DeviceState;
  
  /// The most reports that the device takes from the queue while earlier ones are still being
-@@ -190,7 +190,7 @@
+@@ -190,7 +192,7 @@
  
  /// Smaller or unaligned reports are only madvise()d, so that the guest can't make the VMM split
  /// the stage-2 mapping of its RAM into small pieces, and because the VMM only replaces whole
@@ -24,7 +30,7 @@
  fn reclaimable(addr: GuestAddress, len: usize) -> bool {
      let len = len as u64;
      len != 0 && addr.0.is_multiple_of(RECLAIM_BLOCK_SIZE) && len.is_multiple_of(RECLAIM_BLOCK_SIZE)
-@@ -326,9 +326,11 @@
+@@ -326,9 +328,11 @@
          assert!(reclaimable(GuestAddress(0x8000_0000), 2 << 20));
          assert!(reclaimable(GuestAddress(0x8020_0000), 4 << 20));
          assert!(!reclaimable(GuestAddress(0x8000_0000), 0));
@@ -39,7 +45,7 @@
      }
  
      #[test]
-@@ -446,7 +448,7 @@
+@@ -446,7 +450,7 @@
      fn test_small_reports_released_right_away() {
          let mem = guest_memory();
          let mut dev = TestDevice::new(&mem, Some(FreePageReportingMode::Replace));
@@ -50,7 +56,13 @@
          assert!(dev.worker.try_recv().is_err());
 --- krun-devices/src/virtio/balloon/mod.rs
 +++ krun-devices/src/virtio/balloon/mod.rs
-@@ -19,6 +19,13 @@
+@@ -1,3 +1,5 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ mod device;
+ mod event_handler;
+ #[cfg(target_os = "linux")]
+@@ -19,6 +21,13 @@
  pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
  pub use self::device::Balloon;
  
@@ -64,7 +76,7 @@
  mod defs {
      use super::super::QueueConfig;
  
-@@ -47,7 +54,7 @@
+@@ -47,7 +56,7 @@
      Default = 0,
      /// On macOS, have the VMM replace the reported pages with fresh memory, which releases them
      /// even if the guest has written to them, at the cost of a few system calls per report. For
@@ -72,6 +84,1475 @@
 +    /// this, the VMM maps guest RAM in blocks, and replaces whole blocks only.
      /// Other platforms don't implement this, and use [`FreePageReportingMode::Default`].
      Replace = 1,
+ }
+--- krun-devices/src/virtio/block/device.rs
++++ krun-devices/src/virtio/block/device.rs
+@@ -4,12 +4,15 @@
+ // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the THIRD-PARTY file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::cmp;
+ use std::fs::{File, OpenOptions};
+ use std::io::{self, Write};
+ use std::mem::size_of;
+ use std::num::NonZeroUsize;
++#[cfg(unix)]
++use std::os::fd::AsRawFd;
+ #[cfg(target_os = "linux")]
+ use std::os::linux::fs::MetadataExt;
+ #[cfg(target_os = "macos")]
+@@ -79,10 +82,49 @@
+     }
+ }
+ 
++/// The file of a raw image, opened once more for what needs neither the format nor its locks:
++/// writes that bypass the host's page cache, and syncs that let reads and writes go on.
++pub(crate) struct RawFile {
++    file: File,
++    sync_mode: SyncMode,
++}
++
++impl RawFile {
++    #[cfg(target_os = "macos")]
++    fn open(path: &Path, sync_mode: SyncMode) -> io::Result<Self> {
++        let file = OpenOptions::new().write(true).open(path)?;
++        // SAFETY: the descriptor is open, and the argument is a plain number.
++        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        Ok(Self { file, sync_mode })
++    }
++
++    fn sync(&self) -> io::Result<()> {
++        if self.sync_mode != SyncMode::Relaxed {
++            return self.file.sync_all();
++        }
++        #[cfg(unix)]
++        loop {
++            // SAFETY: the descriptor is open.
++            if unsafe { libc::fsync(self.file.as_raw_fd()) } == 0 {
++                return Ok(());
++            }
++            let e = io::Error::last_os_error();
++            if e.kind() != io::ErrorKind::Interrupted {
++                return Err(e);
++            }
++        }
++        #[cfg(not(unix))]
++        self.file.sync_all()
++    }
++}
++
+ /// Helper object for setting up all `Block` fields derived from its backing file.
+ pub(crate) struct DiskProperties {
+     cache_type: CacheType,
+     pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
++    raw: Option<Arc<RawFile>>,
+     nsectors: u64,
+     image_id: Vec<u8>,
+ }
+@@ -90,6 +132,7 @@
+ impl DiskProperties {
+     pub fn new(
+         disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
++        raw: Option<Arc<RawFile>>,
+         disk_image_id: Vec<u8>,
+         cache_type: CacheType,
+     ) -> io::Result<Self> {
+@@ -109,9 +152,25 @@
+             nsectors: disk_size >> SECTOR_SHIFT,
+             image_id: disk_image_id,
+             file: disk_image,
++            raw,
+         })
+     }
+ 
++    /// Takes writes past the host's page cache.
++    pub(crate) fn direct(&self) -> Option<&File> {
++        self.raw.as_ref().map(|raw| &raw.file)
++    }
++
++    /// Makes permanent what has been written.
++    pub(crate) fn sync(&self) -> io::Result<()> {
++        if let Some(raw) = &self.raw {
++            return raw.sync();
++        }
++        let file = self.file.write().unwrap();
++        file.flush()?;
++        file.sync()
++    }
++
+     pub fn nsectors(&self) -> u64 {
+         self.nsectors
+     }
+@@ -186,14 +245,9 @@
+     fn drop(&mut self) {
+         match self.cache_type {
+             CacheType::Writeback => {
+-                // flush() first to force any cached data out.
+-                if self.file.write().unwrap().flush().is_err() {
+-                    error!("Failed to flush block data on drop.");
++                if let Err(e) = self.sync() {
++                    error!("Failed to sync block data on drop: {e}");
+                 }
+-                // Sync data out to physical media on host.
+-                if self.file.write().unwrap().sync().is_err() {
+-                    error!("Failed to sync block data on drop.")
+-                }
+             }
+             CacheType::Unsafe => {
+                 // This is a noop.
+@@ -248,6 +302,7 @@
+     disk: Option<DiskProperties>,
+     cache_type: CacheType,
+     disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
++    raw: Option<Arc<RawFile>>,
+     disk_image_id: Vec<u8>,
+     worker_thread: Option<JoinHandle<()>>,
+     worker_stopfd: EventFd,
+@@ -291,6 +346,16 @@
+ 
+         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
+ 
++        #[cfg(target_os = "macos")]
++        let raw = (disk_image_format == DiskFormat::Raw
++            && !is_disk_read_only
++            && !direct_io
++            && disk_image.metadata()?.is_file())
++        .then(|| RawFile::open(&disk_image_path, sync_mode).map(Arc::new))
++        .transpose()?;
++        #[cfg(not(target_os = "macos"))]
++        let raw = None;
++
+         let file_opts = StorageOpenOptions::new()
+             .write(!is_disk_read_only)
+             .filename(disk_image_path)
+@@ -327,8 +392,12 @@
+ 
+         let disk_image = Arc::new(RwLock::new(disk_image));
+ 
+-        let disk_properties =
+-            DiskProperties::new(disk_image.clone(), disk_image_id.clone(), cache_type)?;
++        let disk_properties = DiskProperties::new(
++            disk_image.clone(),
++            raw.clone(),
++            disk_image_id.clone(),
++            cache_type,
++        )?;
+ 
+         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
+             | (1u64 << VIRTIO_BLK_F_SEG_MAX)
+@@ -365,6 +434,7 @@
+             disk: Some(disk_properties),
+             cache_type,
+             disk_image,
++            raw,
+             disk_image_id,
+             avail_features,
+             acked_features: 0u64,
+@@ -376,6 +446,11 @@
+         })
+     }
+ 
++    #[cfg(test)]
++    pub(super) fn take_disk(&mut self) -> DiskProperties {
++        self.disk.take().unwrap()
++    }
++
+     /// Provides the ID of this block device.
+     pub fn id(&self) -> &String {
+         &self.id
+@@ -462,6 +537,7 @@
+             Some(d) => d,
+             None => DiskProperties::new(
+                 Arc::clone(&self.disk_image),
++                self.raw.clone(),
+                 self.disk_image_id.clone(),
+                 self.cache_type,
+             )
+--- krun-devices/src/virtio/block/worker.rs
++++ krun-devices/src/virtio/block/worker.rs
+@@ -1,21 +1,23 @@
++// Changed for Coble: see patches/krun-devices.patch.
++
+ use crate::virtio::descriptor_utils::{Reader, Writer};
+ 
+ use super::super::DeviceQueue;
+ use super::device::{CacheType, DiskProperties};
+ use crate::virtio::DescriptorChain;
+ 
+-use crate::virtio::InterruptTransport;
+-use crossbeam_channel::{Receiver, Sender, unbounded};
+-use std::collections::TryReserveError;
++use crate::virtio::file_traits::FileReadWriteAtVolatile;
++use crate::virtio::{InterruptTransport, Queue};
++use crossbeam_channel::{Sender, unbounded};
+ use std::io::{self, Write};
+ use std::num::NonZeroUsize;
+ #[cfg(unix)]
+ use std::os::fd::AsRawFd;
+ use std::result;
+-use std::sync::Mutex;
++use std::sync::{Arc, Mutex};
+ use std::thread::{self, JoinHandle};
+ use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
+-use utils::eventfd::{EFD_NONBLOCK, EventFd};
++use utils::eventfd::EventFd;
+ #[cfg(target_os = "windows")]
+ use utils::windows::AsRawFd;
+ use virtio_bindings::virtio_blk::*;
+@@ -63,168 +65,202 @@
+ // Safe because DiscardWriteData only contains plain data.
+ unsafe impl ByteValued for DiscardWriteData {}
+ 
+-#[derive(Debug)]
+-struct ReadJob {
++/// A request with the addresses that it had when it came, since the guest can change its descriptors.
++struct Job {
+     head_index: u16,
+-    sector: u64,
+-    data_len: usize,
+-    buffers: Vec<(GuestAddress, u32)>,
+-    _buffer_permit: ReadBufferPermit,
++    readable: Vec<(GuestAddress, u32)>,
++    writable: Vec<(GuestAddress, u32)>,
+ }
+ 
+-struct ReadCompletion {
+-    job: ReadJob,
+-    data: Option<Vec<u8>>,
++impl Job {
++    fn new(head: DescriptorChain) -> Self {
++        let address = |desc: DescriptorChain| (desc.addr, desc.len);
++        Self {
++            head_index: head.index,
++            readable: head.clone().into_iter().readable().map(address).collect(),
++            writable: head.into_iter().writable().map(address).collect(),
++        }
++    }
+ }
+ 
+-// Aliased guest descriptors can make a read's total length exceed guest RAM and exhaust host memory.
+-const PARALLEL_READ_BUFFER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
++/// What every thread needs that does requests.
++struct Requests {
++    queue: Mutex<Queue>,
++    interrupt: InterruptTransport,
++    mem: GuestMemoryMmap,
++    disk: DiskProperties,
++}
+ 
+-static AVAILABLE_READ_BUFFER_BYTES: Mutex<usize> = Mutex::new(PARALLEL_READ_BUFFER_BUDGET_BYTES);
++impl Requests {
++    fn next(&self) -> Option<Job> {
++        self.queue.lock().unwrap().pop(&self.mem).map(Job::new)
++    }
+ 
+-#[derive(Debug)]
+-struct ReadBufferPermit(usize);
++    fn finish(&self, head_index: u16, len: u32) {
++        let notify = {
++            let mut queue = self.queue.lock().unwrap();
++            if let Err(e) = queue.add_used(&self.mem, head_index, len) {
++                error!("failed to add used elements to the queue: {e:?}");
++            }
++            queue.needs_notification(&self.mem).unwrap()
++        };
++        if notify && let Err(e) = self.interrupt.try_signal_used_queue() {
++            error!("error signalling queue: {e:?}");
++        }
++    }
+ 
+-impl ReadBufferPermit {
+-    fn try_acquire(bytes: usize) -> Option<Self> {
+-        let mut available = AVAILABLE_READ_BUFFER_BYTES.lock().unwrap();
+-        *available = available.checked_sub(bytes)?;
+-        Some(Self(bytes))
++    /// Does a request here, or in the pool if there is one and it can take long.
++    fn handle(&self, job: Job, pool: Option<&Sender<Job>>) {
++        let head_index = job.head_index;
++        let mut writer = match Writer::from_guest_buffers(&self.mem, job.writable.iter().copied()) {
++            Ok(writer) => writer,
++            Err(e) => {
++                error!("invalid descriptor chain: {e:?}");
++                return self.finish(head_index, 0);
++            }
++        };
++        let Some(data_len) = writer.available_bytes().checked_sub(1) else {
++            return self.finish(head_index, 0);
++        };
++        let mut status_writer = writer.split_at(data_len).unwrap();
++
++        let result = match self.read_header(&job) {
++            Ok((header, reader)) => {
++                if let Some(pool) = pool
++                    && takes_long(&header, &reader)
++                {
++                    // The threads of the pool outlive its sender.
++                    return pool.send(job).unwrap();
++                }
++                BlockWorker::process_request(header, reader, &mut writer, &self.disk)
++            }
++            Err(e) => Err(e),
++        };
++        let (status, len) = match result {
++            Ok(len) => (VIRTIO_BLK_S_OK, len),
++            Err(e) => {
++                error!("error processing request: {e:?}");
++                (VIRTIO_BLK_S_IOERR, 0)
++            }
++        };
++        let status_len = match status_writer.write_obj(status as u8) {
++            Ok(()) => 1,
++            Err(e) => {
++                error!("Failed to write virtio block status: {e:?}");
++                0
++            }
++        };
++        self.finish(head_index, (len + status_len) as u32);
+     }
++
++    fn read_header(&self, job: &Job) -> result::Result<(RequestHeader, Reader<'_>), RequestError> {
++        let mut reader = Reader::from_guest_buffers(&self.mem, job.readable.iter().copied())
++            .map_err(|e| {
++                error!("invalid descriptor chain: {e:?}");
++                RequestError::InvalidDataLength
++            })?;
++        let header = reader
++            .read_obj()
++            .map_err(RequestError::ReadingFromDescriptor)?;
++        Ok((header, reader))
++    }
+ }
+ 
+-impl Drop for ReadBufferPermit {
+-    fn drop(&mut self) {
+-        *AVAILABLE_READ_BUFFER_BYTES.lock().unwrap() += self.0;
++/// Whether a request is worth the way to another thread. A small write only goes to the host's page cache.
++fn takes_long(header: &RequestHeader, data: &Reader) -> bool {
++    match header.request_type {
++        VIRTIO_BLK_T_OUT => data.available_bytes() >= DIRECT_WRITE_BYTES,
++        VIRTIO_BLK_T_GET_ID => false,
++        _ => true,
+     }
+ }
+ 
+-struct ReadPool {
+-    jobs: Option<Sender<ReadJob>>,
+-    completions: Receiver<ReadCompletion>,
+-    event: EventFd,
++/// From this size on, a write bypasses the host's page cache. The guest has the data in its own.
++const DIRECT_WRITE_BYTES: usize = 64 * 1024;
++
++/// macOS writes whole pages directly. If a write begins or ends elsewhere, all of it goes through the
++/// page cache, and slower than usual. So the ends are written on their own.
++const HOST_PAGE_BYTES: u64 = 16 * 1024;
++
++fn write_data(mut data: Reader, disk: &DiskProperties, offset: u64) -> io::Result<usize> {
++    let len = data.available_bytes();
++    let end = offset
++        .checked_add(len as u64)
++        .filter(|end| *end <= disk.nsectors() * 512)
++        .ok_or_else(|| io::Error::other("write past the end of the disk"))?;
++    let start = offset.next_multiple_of(HOST_PAGE_BYTES);
++    let stop = end - end % HOST_PAGE_BYTES;
++    if let Some(direct) = disk.direct()
++        && start + DIRECT_WRITE_BYTES as u64 <= stop
++    {
++        let mut pages = data
++            .split_at((start - offset) as usize)
++            .map_err(io::Error::other)?;
++        let last = pages
++            .split_at((stop - start) as usize)
++            .map_err(io::Error::other)?;
++        write_all(pages, direct, start)?;
++        write_all(last, disk, stop)?;
++    }
++    write_all(data, disk, offset)?;
++    Ok(len)
++}
++
++fn write_all(
++    mut data: Reader,
++    to: impl FileReadWriteAtVolatile + Copy,
++    mut offset: u64,
++) -> io::Result<()> {
++    while data.available_bytes() > 0 {
++        match data.read_to_at(to, data.available_bytes(), offset) {
++            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
++            Ok(n) => offset += n as u64,
++            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
++            Err(e) => return Err(e),
++        }
++    }
++    Ok(())
++}
++
++/// Threads for the requests that take long. Dropping it waits until all of them are done.
++struct Pool {
++    jobs: Option<Sender<Job>>,
+     workers: Vec<JoinHandle<()>>,
+-    pending: usize,
+ }
+ 
+-impl ReadPool {
+-    fn new(size: usize, disk: &DiskProperties) -> Self {
+-        let (jobs, rx) = unbounded::<ReadJob>();
+-        // Workers must be able to finish while the dispatcher joins them on drop.
+-        let (tx, completions) = unbounded();
+-        let event = EventFd::new(EFD_NONBLOCK).unwrap();
++impl Pool {
++    fn new(size: usize, requests: &Arc<Requests>) -> Self {
++        let (jobs, rx) = unbounded::<Job>();
+         let workers = (0..size)
+             .map(|i| {
+-                let rx = rx.clone();
+-                let tx = tx.clone();
+-                let event = event.try_clone().unwrap();
+-                let disk = disk.file.clone();
++                let (rx, requests) = (rx.clone(), requests.clone());
+                 thread::Builder::new()
+-                    .name(format!("block read worker {i}"))
+-                    .spawn(move || {
+-                        while let Ok(job) = rx.recv() {
+-                            let data = (|| {
+-                                let mut data =
+-                                    allocate_read_buffer(job.data_len).map_err(io::Error::other)?;
+-                                let offset = job
+-                                    .sector
+-                                    .checked_mul(512)
+-                                    .ok_or_else(|| io::Error::other("invalid read sector"))?;
+-                                disk.read().unwrap().read(&mut data, offset)?;
+-                                Ok::<_, io::Error>(data)
+-                            })();
+-                            let data = match data {
+-                                Ok(data) => Some(data),
+-                                Err(e) => {
+-                                    error!("error processing read request: {e:?}");
+-                                    None
+-                                }
+-                            };
+-                            if tx.send(ReadCompletion { job, data }).is_err() {
+-                                return;
+-                            }
+-                            if let Err(e) = event.write(1) {
+-                                error!("failed to signal read completion: {e:?}");
+-                            }
+-                        }
+-                    })
++                    .name(format!("block worker {i}"))
++                    .spawn(move || rx.iter().for_each(|job| requests.handle(job, None)))
+                     .unwrap()
+             })
+             .collect();
+         Self {
+             jobs: Some(jobs),
+-            completions,
+-            event,
+             workers,
+-            pending: 0,
+         }
+     }
+ }
+ 
+-impl Drop for ReadPool {
++impl Drop for Pool {
+     fn drop(&mut self) {
+         self.jobs.take();
+         for worker in self.workers.drain(..) {
+             if let Err(e) = worker.join() {
+-                error!("error waiting for read worker thread: {e:?}");
++                error!("error waiting for block worker thread: {e:?}");
+             }
+         }
+     }
+ }
+ 
+-// Keep allocation fallible because the size comes from guest descriptors.
+-#[allow(clippy::slow_vector_initialization)]
+-fn allocate_read_buffer(len: usize) -> result::Result<Vec<u8>, TryReserveError> {
+-    let mut buffer = Vec::new();
+-    buffer.try_reserve_exact(len)?;
+-    buffer.resize(len, 0);
+-    Ok(buffer)
+-}
+-
+-fn write_read_completion(mem: &GuestMemoryMmap, completion: ReadCompletion) -> (u16, u32) {
+-    let head_index = completion.job.head_index;
+-    let mut writer = match Writer::from_guest_buffers(mem, completion.job.buffers.iter().copied()) {
+-        Ok(writer) => writer,
+-        Err(e) => {
+-            error!("invalid read completion descriptor chain: {e:?}");
+-            return (head_index, 0);
+-        }
+-    };
+-    let mut status_writer = match writer.split_at(completion.job.data_len) {
+-        Ok(writer) => writer,
+-        Err(e) => {
+-            error!("invalid read completion data length: {e:?}");
+-            return (head_index, 0);
+-        }
+-    };
+-
+-    let (status, len): (u8, usize) = match completion.data {
+-        Some(data) => match writer.write_all(&data) {
+-            Ok(()) => (VIRTIO_BLK_S_OK.try_into().unwrap(), data.len()),
+-            Err(e) => {
+-                error!("failed to copy read data to guest memory: {e:?}");
+-                (VIRTIO_BLK_S_IOERR.try_into().unwrap(), 0)
+-            }
+-        },
+-        None => (VIRTIO_BLK_S_IOERR.try_into().unwrap(), 0),
+-    };
+-
+-    let status_len = match status_writer.write_obj(status) {
+-        Ok(()) => 1,
+-        Err(e) => {
+-            error!("Failed to write virtio block status: {e:?}");
+-            0
+-        }
+-    };
+-
+-    (head_index, (len + status_len) as u32)
+-}
+-
+ pub struct BlockWorker {
+-    device_queue: DeviceQueue,
+-    interrupt: InterruptTransport,
+-    mem: GuestMemoryMmap,
+-    disk: DiskProperties,
++    event: Arc<EventFd>,
++    requests: Arc<Requests>,
+     stop_fd: EventFd,
+     parallel_reads: bool,
+     read_pool_size: Option<NonZeroUsize>,
+@@ -241,10 +277,13 @@
+         read_pool_size: Option<NonZeroUsize>,
+     ) -> Self {
+         Self {
+-            device_queue,
+-            interrupt,
+-            mem,
+-            disk,
++            event: device_queue.event,
++            requests: Arc::new(Requests {
++                queue: Mutex::new(device_queue.queue),
++                interrupt,
++                mem,
++                disk,
++            }),
+             stop_fd,
+             parallel_reads,
+             read_pool_size,
+@@ -258,19 +297,19 @@
+             .unwrap()
+     }
+ 
+-    fn work(mut self) {
+-        let virtq_ev_fd = self.device_queue.event.as_raw_fd();
++    fn work(self) {
++        let virtq_ev_fd = self.event.as_raw_fd();
+         let stop_ev_fd = self.stop_fd.as_raw_fd();
+-        let read_pool_size = if self.parallel_reads {
+-            resolve_read_pool_size(
+-                self.read_pool_size,
+-                thread::available_parallelism().ok().map(|n| n.get()),
+-            )
+-        } else {
+-            None
+-        };
+-        let mut read_pool = read_pool_size.map(|size| ReadPool::new(size, &self.disk));
+-        let read_completion_ev_fd = read_pool.as_ref().map(|pool| pool.event.as_raw_fd());
++        let pool = self
++            .parallel_reads
++            .then(|| {
++                resolve_read_pool_size(
++                    self.read_pool_size,
++                    thread::available_parallelism().ok().map(|n| n.get()),
++                )
++            })
++            .flatten()
++            .map(|size| Pool::new(size, &self.requests));
+         let mut epoll = Epoll::new().unwrap();
+ 
+         let _ = epoll.ctl(
+@@ -285,14 +324,6 @@
+             &EpollEvent::new(EventSet::IN, stop_ev_fd as u64),
+         );
+ 
+-        if let Some(fd) = read_completion_ev_fd {
+-            let _ = epoll.ctl(
+-                ControlOperation::Add,
+-                fd,
+-                &EpollEvent::new(EventSet::IN, fd as u64),
+-            );
+-        }
+-
+         let mut epoll_events = vec![EpollEvent::new(EventSet::empty(), 0); 32];
+         loop {
+             match epoll.wait(epoll_events.len(), -1, epoll_events.as_mut_slice()) {
+@@ -302,31 +333,15 @@
+                         let event_set = epoll_event.event_set();
+                         match event_set {
+                             EventSet::IN if source == virtq_ev_fd => {
+-                                if let Err(e) = self.device_queue.event.read() {
++                                if let Err(e) = self.event.read() {
+                                     error!("Failed to get queue event: {e:?}");
+                                 } else {
+-                                    self.process_virtio_queues(read_pool.as_mut());
++                                    self.process_virtio_queues(pool.as_ref());
+                                 }
+                             }
+-                            EventSet::IN if Some(source) == read_completion_ev_fd => {
+-                                let pool = read_pool.as_mut().unwrap();
+-                                if let Err(e) = pool.event.read() {
+-                                    error!("Failed to get read completion event: {e:?}");
+-                                }
+-                                self.process_read_completions(pool);
+-                            }
+                             EventSet::IN if source == stop_ev_fd => {
+                                 debug!("stopping worker thread");
+                                 let _ = self.stop_fd.read();
+-                                if let Some(pool) = read_pool.as_mut() {
+-                                    pool.jobs.take();
+-                                    for completion in pool.completions.iter() {
+-                                        let (head, len) =
+-                                            write_read_completion(&self.mem, completion);
+-                                        self.add_used(head, len);
+-                                    }
+-                                    self.signal_used_queue();
+-                                }
+                                 return;
+                             }
+                             _ => {
+@@ -344,170 +359,23 @@
+         }
+     }
+ 
+-    fn add_used(&mut self, head_index: u16, len: u32) {
+-        if let Err(e) = self.device_queue.queue.add_used(&self.mem, head_index, len) {
+-            error!("failed to add used elements to the queue: {e:?}");
+-        }
+-    }
+-
+-    fn signal_used_queue(&mut self) {
+-        if self
+-            .device_queue
+-            .queue
+-            .needs_notification(&self.mem)
+-            .unwrap()
+-            && let Err(e) = self.interrupt.try_signal_used_queue()
+-        {
+-            error!("error signalling queue: {e:?}");
+-        }
+-    }
+-
+-    fn process_read_completions(&mut self, pool: &mut ReadPool) {
+-        let pending = pool.pending;
+-        for completion in pool.completions.try_iter() {
+-            pool.pending -= 1;
+-            let (head, len) = write_read_completion(&self.mem, completion);
+-            self.add_used(head, len);
+-        }
+-        if pool.pending != pending {
+-            self.signal_used_queue();
+-        }
+-    }
+-
+-    fn process_virtio_queues(&mut self, mut read_pool: Option<&mut ReadPool>) {
+-        let mem = self.mem.clone();
++    fn process_virtio_queues(&self, pool: Option<&Pool>) {
++        let Requests { queue, mem, .. } = &*self.requests;
+         loop {
+-            self.device_queue.queue.disable_notification(&mem).unwrap();
+-            while let Some(head) = self.device_queue.queue.pop(&mem) {
+-                self.dispatch_request(&mem, read_pool.as_deref_mut(), head);
++            queue.lock().unwrap().disable_notification(mem).unwrap();
++            while let Some(job) = self.requests.next() {
++                self.requests
++                    .handle(job, pool.and_then(|pool| pool.jobs.as_ref()));
+             }
+-            if !self.device_queue.queue.enable_notification(&mem).unwrap() {
++            if !queue.lock().unwrap().enable_notification(mem).unwrap() {
+                 break;
+             }
+         }
+     }
+ 
+-    fn dispatch_request(
+-        &mut self,
+-        mem: &GuestMemoryMmap,
+-        read_pool: Option<&mut ReadPool>,
+-        head: DescriptorChain<'_>,
+-    ) {
+-        let head_index = head.index;
+-        let buffers: Vec<_> = head
+-            .clone()
+-            .into_iter()
+-            .writable()
+-            .map(|desc| (desc.addr, desc.len))
+-            .collect();
+-        let mut writer = match Writer::from_guest_buffers(mem, buffers.iter().copied()) {
+-            Ok(writer) => writer,
+-            Err(e) => {
+-                error!("invalid descriptor chain: {e:?}");
+-                self.add_used(head_index, 0);
+-                self.signal_used_queue();
+-                return;
+-            }
+-        };
+-        let Some(data_len) = writer.available_bytes().checked_sub(1) else {
+-            self.add_used(head_index, 0);
+-            self.signal_used_queue();
+-            return;
+-        };
+-        let status_writer = writer.split_at(data_len).unwrap();
+-        let mut reader = match Reader::new(mem, head.clone()) {
+-            Ok(r) => r,
+-            Err(e) => {
+-                error!("invalid descriptor chain: {e:?}");
+-                self.complete_request(
+-                    head_index,
+-                    status_writer,
+-                    Err(RequestError::InvalidDataLength),
+-                );
+-                return;
+-            }
+-        };
+-        let request_header: RequestHeader = match reader.read_obj() {
+-            Ok(h) => h,
+-            Err(e) => {
+-                error!("invalid request header: {e:?}");
+-                self.complete_request(
+-                    head_index,
+-                    status_writer,
+-                    Err(RequestError::ReadingFromDescriptor(e)),
+-                );
+-                return;
+-            }
+-        };
+-
+-        if request_header.request_type == VIRTIO_BLK_T_IN
+-            && let Some(pool) = read_pool
+-        {
+-            self.process_read_completions(pool);
+-            if pool.pending == pool.workers.len() {
+-                let completion = pool.completions.recv().unwrap();
+-                pool.pending -= 1;
+-                let (head, len) = write_read_completion(mem, completion);
+-                self.add_used(head, len);
+-                self.signal_used_queue();
+-            }
+-            if !data_len.is_multiple_of(512) {
+-                self.complete_request(
+-                    head_index,
+-                    status_writer,
+-                    Err(RequestError::InvalidDataLength),
+-                );
+-                return;
+-            }
+-            if let Some(permit) = ReadBufferPermit::try_acquire(data_len) {
+-                pool.jobs
+-                    .as_ref()
+-                    .unwrap()
+-                    .send(ReadJob {
+-                        head_index,
+-                        sector: request_header.sector,
+-                        data_len,
+-                        buffers,
+-                        _buffer_permit: permit,
+-                    })
+-                    .unwrap();
+-                pool.pending += 1;
+-                return;
+-            }
+-        }
+-
+-        let result = Self::process_request(request_header, &mut reader, &mut writer, &self.disk);
+-        self.complete_request(head_index, status_writer, result);
+-    }
+-
+-    fn complete_request(
+-        &mut self,
+-        head_index: u16,
+-        mut writer: Writer,
+-        result: result::Result<usize, RequestError>,
+-    ) {
+-        let (status, len): (u8, usize) = match result {
+-            Ok(l) => (VIRTIO_BLK_S_OK.try_into().unwrap(), l),
+-            Err(e) => {
+-                error!("error processing request: {e:?}");
+-                (VIRTIO_BLK_S_IOERR.try_into().unwrap(), 0)
+-            }
+-        };
+-
+-        let status_len = match writer.write_obj(status) {
+-            Ok(()) => 1,
+-            Err(e) => {
+-                error!("Failed to write virtio block status: {e:?}");
+-                0
+-            }
+-        };
+-        self.add_used(head_index, (len + status_len) as u32);
+-        self.signal_used_queue();
+-    }
+-
+     fn process_request(
+         request_header: RequestHeader,
+-        reader: &mut Reader,
++        mut reader: Reader,
+         writer: &mut Writer,
+         disk: &DiskProperties,
+     ) -> result::Result<usize, RequestError> {
+@@ -535,18 +403,14 @@
+                 if !data_len.is_multiple_of(512) {
+                     Err(RequestError::InvalidDataLength)
+                 } else {
+-                    reader
+-                        .read_to_at(disk, data_len, offset)
+-                        .map_err(RequestError::ReadingFromDescriptor)
++                    write_data(reader, disk, offset).map_err(RequestError::ReadingFromDescriptor)
+                 }
+             }
+             VIRTIO_BLK_T_FLUSH => match disk.cache_type() {
+-                CacheType::Writeback => {
+-                    let diskfile = disk.file.write().unwrap();
+-                    diskfile.flush().map_err(RequestError::FlushingToDisk)?;
+-                    diskfile.sync().map_err(RequestError::FlushingToDisk)?;
+-                    Ok(0)
+-                }
++                CacheType::Writeback => disk
++                    .sync()
++                    .map(|()| 0)
++                    .map_err(RequestError::FlushingToDisk),
+                 CacheType::Unsafe => Ok(0),
+             },
+             VIRTIO_BLK_T_GET_ID => {
+@@ -618,179 +482,202 @@
+ mod tests {
+     use super::*;
+     use crate::legacy::DummyIrqChip;
++    use crate::virtio::block::{Block, DiskFormat, SyncMode};
+     use crate::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
+     use crate::virtio::queue::tests::VirtQueue;
+-    use imago::{DynStorage, FormatAccess, Storage, StorageOpenOptions, file::File, raw::Raw};
+-    use std::sync::{Arc, RwLock};
++    use std::fs;
+     use tempfile::NamedTempFile;
++    use utils::eventfd::EFD_NONBLOCK;
+     use vm_memory::Bytes;
+ 
+-    fn test_disk(direct_io: bool) -> DiskProperties {
++    /// The queue of up to 512 entries is at the start of guest memory, the buffers after it.
++    const TABLE: GuestAddress = GuestAddress(0);
++    const BUFFERS: u64 = 0x8000;
++
++    /// A disk in a file, opened as a VM would open it.
++    fn disk(content: &[u8]) -> (NamedTempFile, DiskProperties) {
+         let mut backing = NamedTempFile::new().unwrap();
+-        backing.write_all(&[0x11; 512]).unwrap();
+-        backing.write_all(&[0x22; 512]).unwrap();
+-        let file = File::open(
+-            StorageOpenOptions::new()
+-                .filename(backing.path())
+-                .write(true)
+-                .direct(direct_io),
++        backing.write_all(content).unwrap();
++        let mut block = Block::new(
++            "test".into(),
++            None,
++            CacheType::Writeback,
++            backing.path().into(),
++            DiskFormat::Raw,
++            false,
++            false,
++            SyncMode::Relaxed,
++            true,
++            None,
+         )
+         .unwrap();
+-        let raw = Raw::<Box<dyn DynStorage>>::open_image(Box::new(file), true).unwrap();
+-        DiskProperties::new(
+-            Arc::new(RwLock::new(FormatAccess::new(raw))),
+-            Vec::new(),
+-            CacheType::Unsafe,
+-        )
+-        .unwrap()
++        (backing, block.take_disk())
+     }
+ 
+-    fn wait_for_completion(pool: &ReadPool) {
+-        let mut epoll = Epoll::new().unwrap();
+-        epoll
+-            .ctl(
+-                ControlOperation::Add,
+-                pool.event.as_raw_fd(),
+-                &EpollEvent::new(EventSet::IN, 0),
+-            )
+-            .unwrap();
+-        let mut events = [EpollEvent::new(EventSet::empty(), 0)];
+-        assert_eq!(epoll.wait(1, 1000, &mut events).unwrap(), 1);
++    fn requests(mem: &GuestMemoryMmap, queue: &VirtQueue, disk: DiskProperties) -> Arc<Requests> {
++        let worker = BlockWorker::new(
++            DeviceQueue::new(
++                queue.create_queue(),
++                Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
++            ),
++            InterruptTransport::new(DummyIrqChip::new().into(), "block test".into()).unwrap(),
++            mem.clone(),
++            disk,
++            EventFd::new(EFD_NONBLOCK).unwrap(),
++            true,
++            None,
++        );
++        worker.requests
+     }
+ 
++    /// Puts a request into guest memory: the header, `body` for the device, room for `answer` bytes and the status.
++    fn request(
++        mem: &GuestMemoryMmap,
++        request_type: u32,
++        sector: u64,
++        body: &[u8],
++        answer: usize,
++    ) -> (Job, GuestAddress) {
++        let header = RequestHeader {
++            request_type,
++            sector,
++            ..Default::default()
++        };
++        let mut parts = vec![(DescriptorType::Readable, 16)];
++        // Pieces of 4 kB, as a guest without large pages has them, but not more than fit in a chain.
++        let piece = (body.len() / 64).next_multiple_of(4096).max(4096);
++        parts.extend(
++            body.chunks(piece)
++                .map(|piece| (DescriptorType::Readable, piece.len() as u32)),
++        );
++        parts.push((DescriptorType::Writable, answer as u32 + 1));
++        let chain = create_descriptor_chain(mem, TABLE, GuestAddress(BUFFERS), parts, 0).unwrap();
++        mem.write_obj(header, GuestAddress(BUFFERS)).unwrap();
++        mem.write_slice(body, GuestAddress(BUFFERS + 16)).unwrap();
++        let answer_at = GuestAddress(BUFFERS + 16 + body.len() as u64);
++        mem.write_slice(&vec![0xaa; answer + 1], answer_at).unwrap();
++        (Job::new(chain), answer_at)
++    }
++
++    /// Does it here or in a pool that ends right after.
++    fn run(requests: &Arc<Requests>, job: Job, pooled: bool) {
++        let pool = pooled.then(|| Pool::new(2, requests));
++        requests.handle(job, pool.as_ref().and_then(|pool| pool.jobs.as_ref()));
++    }
++
+     #[test]
+-    fn serialized_and_fallback_reads_keep_status_outside_data() {
+-        for (parallel, data_len, sector, status, used_len) in [
+-            (false, 512, 0, VIRTIO_BLK_S_OK, 513),
+-            (false, 512, u64::MAX, VIRTIO_BLK_S_IOERR, 1),
+-            (true, 512, 0, VIRTIO_BLK_S_OK, 513),
+-            (true, 512, u64::MAX, VIRTIO_BLK_S_IOERR, 1),
+-            (
+-                true,
+-                PARALLEL_READ_BUFFER_BUDGET_BYTES + 512,
+-                u64::MAX,
+-                VIRTIO_BLK_S_IOERR,
+-                1,
+-            ),
+-            (true, 511, 0, VIRTIO_BLK_S_IOERR, 1),
+-        ] {
+-            let mem =
+-                GuestMemoryMmap::from_ranges(&[(GuestAddress(0), data_len + 0x2000)]).unwrap();
+-            let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
+-            let head = create_descriptor_chain(
+-                &mem,
+-                GuestAddress(0),
+-                GuestAddress(0x1000),
+-                vec![
+-                    (DescriptorType::Readable, 16),
+-                    (DescriptorType::Writable, (data_len + 1) as u32),
+-                ],
+-                0,
+-            )
+-            .unwrap();
+-            mem.write_obj(
+-                RequestHeader {
+-                    request_type: VIRTIO_BLK_T_IN,
+-                    sector,
+-                    ..Default::default()
+-                },
+-                GuestAddress(0x1000),
+-            )
+-            .unwrap();
+-            let data_addr = GuestAddress(0x1010);
+-            let status_addr = GuestAddress(0x1010 + data_len as u64);
+-            mem.write_obj(0xaa_u8, data_addr).unwrap();
+-            mem.write_obj(0xff_u8, status_addr).unwrap();
+-            let mut worker = BlockWorker::new(
+-                DeviceQueue::new(
+-                    queue.create_queue(),
+-                    Arc::new(EventFd::new(EFD_NONBLOCK).unwrap()),
+-                ),
+-                InterruptTransport::new(DummyIrqChip::new().into(), "block test".into()).unwrap(),
+-                mem.clone(),
+-                test_disk(false),
+-                EventFd::new(EFD_NONBLOCK).unwrap(),
+-                parallel,
+-                None,
+-            );
+-            let mut pool = parallel.then(|| ReadPool::new(2, &worker.disk));
+-            worker.dispatch_request(&mem, pool.as_mut(), head);
+-            if let Some(pool) = pool.as_mut()
+-                && pool.pending != 0
+-            {
+-                assert_eq!(mem.read_obj::<u8>(status_addr).unwrap(), 0xff);
+-                mem.write_slice(&[0; 32], GuestAddress(0)).unwrap();
+-                wait_for_completion(pool);
+-                worker.process_read_completions(pool);
+-            }
++    fn reads_keep_the_status_outside_the_data() {
++        for pooled in [false, true] {
++            for (len, sector, status, used) in [
++                (512, 0, VIRTIO_BLK_S_OK, 513),
++                (512, u64::MAX, VIRTIO_BLK_S_IOERR, 1),
++                (511, 0, VIRTIO_BLK_S_IOERR, 1),
++            ] {
++                let mem = GuestMemoryMmap::from_ranges(&[(TABLE, 0x10000)]).unwrap();
++                let queue = VirtQueue::new(TABLE, &mem, 16);
++                let requests = requests(&mem, &queue, disk(&[0x11; 1024]).1);
++                let (job, answer) = request(&mem, VIRTIO_BLK_T_IN, sector, &[], len);
++                // What the guest does to the descriptors from now on changes nothing.
++                mem.write_slice(&[0; 32], TABLE).unwrap();
++                run(&requests, job, pooled);
+ 
+-            assert_eq!(mem.read_obj::<u8>(status_addr).unwrap(), status as u8);
+-            assert_eq!(queue.used.idx.get(), 1);
+-            assert_eq!(queue.used.ring[0].get().len, used_len);
+-            assert_eq!(
+-                mem.read_obj::<u8>(data_addr).unwrap(),
+-                if status == VIRTIO_BLK_S_OK {
++                let mut got = vec![0; len + 1];
++                mem.read_slice(&mut got, answer).unwrap();
++                let data = if status == VIRTIO_BLK_S_OK {
+                     0x11
+                 } else {
+                     0xaa
+-                }
+-            );
+-            assert!(pool.as_ref().is_none_or(|pool| pool.pending == 0));
++                };
++                assert!(got[..len].iter().all(|byte| *byte == data));
++                assert_eq!(got[len], status as u8);
++                assert_eq!(queue.used.idx.get(), 1);
++                assert_eq!(queue.used.ring[0].get().len, used);
++            }
+         }
+     }
+ 
+     #[test]
+-    fn read_pool_wakes_dispatcher_and_drains_overlapping_reads_on_drop() {
+-        for direct_io in [false, true] {
+-            let disk = test_disk(direct_io);
+-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+-            mem.write_slice(&[0xff; 513], GuestAddress(0x100)).unwrap();
+-            let mut pool = ReadPool::new(2, &disk);
+-            let completions = pool.completions.clone();
+-            for sector in 0..2 {
+-                pool.jobs
+-                    .as_ref()
+-                    .unwrap()
+-                    .send(ReadJob {
+-                        head_index: sector as u16,
+-                        sector,
+-                        data_len: 512,
+-                        buffers: vec![(GuestAddress(0x100), 513)],
+-                        _buffer_permit: ReadBufferPermit::try_acquire(512).unwrap(),
+-                    })
+-                    .unwrap();
+-            }
+-            wait_for_completion(&pool);
+-            pool.jobs.take();
+-            drop(pool);
++    fn writes_of_every_size_and_place_arrive_whole() {
++        const SIZE: usize = 2 << 20;
++        let page = HOST_PAGE_BYTES as usize;
++        for pooled in [false, true] {
++            for at in [0, 512, 4096, page - 512, page, 3 * page + 4096] {
++                for len in [512, 4096, 65536, 65536 + 512, 65536 + 2 * page, 1 << 20] {
++                    let mem = GuestMemoryMmap::from_ranges(&[(TABLE, SIZE)]).unwrap();
++                    let queue = VirtQueue::new(TABLE, &mem, 512);
++                    let (file, disk) = disk(&vec![0x11; SIZE]);
++                    let requests = requests(&mem, &queue, disk);
++                    let body: Vec<u8> = (0..len).map(|i| (i / 512 * 7 + i % 251) as u8).collect();
++                    let (job, answer) = request(&mem, VIRTIO_BLK_T_OUT, at as u64 / 512, &body, 0);
++                    run(&requests, job, pooled);
+ 
+-            let mut data = [0; 513];
+-            mem.read_slice(&mut data, GuestAddress(0x100)).unwrap();
+-            assert_eq!(data, [0xff; 513]);
+-            let mut completed = 0;
+-            for completion in completions.try_iter() {
+-                let head = completion.job.head_index;
+-                assert_eq!(write_read_completion(&mem, completion), (head, 513));
+-                mem.read_slice(&mut data, GuestAddress(0x100)).unwrap();
+-                assert_eq!(&data[..512], &[if head == 0 { 0x11 } else { 0x22 }; 512]);
+-                assert_eq!(data[512], VIRTIO_BLK_S_OK as u8);
+-                completed += 1;
++                    assert_eq!(mem.read_obj::<u8>(answer).unwrap(), VIRTIO_BLK_S_OK as u8);
++                    let got = fs::read(file.path()).unwrap();
++                    assert_eq!(got.len(), SIZE);
++                    assert!(got[at..at + len] == body, "{len} bytes at {at}");
++                    let mut others = got[..at].iter().chain(&got[at + len..]);
++                    assert!(others.all(|byte| *byte == 0x11), "{len} bytes at {at}");
++                }
+             }
+-            assert_eq!(completed, 2);
+-            assert!(completions.recv().is_err());
+         }
+     }
+ 
+     #[test]
+-    fn read_buffer_budget_rejects_oversized_parallel_reads() {
+-        assert!(ReadBufferPermit::try_acquire(PARALLEL_READ_BUFFER_BUDGET_BYTES + 1).is_none());
+-        let permit = ReadBufferPermit::try_acquire(63 * 1024 * 1024).unwrap();
+-        assert!(ReadBufferPermit::try_acquire(2 * 1024 * 1024).is_none());
+-        drop(permit);
+-        assert!(ReadBufferPermit::try_acquire(2 * 1024 * 1024).is_some());
++    fn a_direct_write_replaces_what_the_page_cache_holds() {
++        let mem = GuestMemoryMmap::from_ranges(&[(TABLE, 0x40000)]).unwrap();
++        let queue = VirtQueue::new(TABLE, &mem, 64);
++        let (file, disk) = disk(&[0; 0x20000]);
++        let requests = requests(&mem, &queue, disk);
++        // Small ones first, which stay in the page cache, then a large one over them, then small ones again.
++        for (byte, sector, len) in [(1, 8, 4096), (2, 0, 0x20000), (3, 200, 512)] {
++            let (job, _) = request(&mem, VIRTIO_BLK_T_OUT, sector, &vec![byte; len], 0);
++            run(&requests, job, true);
++        }
++        let (job, answer) = request(&mem, VIRTIO_BLK_T_FLUSH, 0, &[], 0);
++        run(&requests, job, true);
++        assert_eq!(mem.read_obj::<u8>(answer).unwrap(), VIRTIO_BLK_S_OK as u8);
++        let mut expected = vec![2; 0x20000];
++        expected[200 * 512..201 * 512].fill(3);
++        assert!(fs::read(file.path()).unwrap() == expected);
++        let (job, answer) = request(&mem, VIRTIO_BLK_T_IN, 0, &[], 0x20000);
++        run(&requests, job, true);
++        let mut got = vec![0; 0x20000];
++        mem.read_slice(&mut got, answer).unwrap();
++        assert!(got == expected);
+     }
+ 
+     #[test]
++    fn a_write_past_the_end_changes_nothing() {
++        let mem = GuestMemoryMmap::from_ranges(&[(TABLE, 0x40000)]).unwrap();
++        let queue = VirtQueue::new(TABLE, &mem, 64);
++        let (file, disk) = disk(&[0x11; 0x20000]);
++        let requests = requests(&mem, &queue, disk);
++        for (sector, len) in [(8, 0x20000), (0x20000 / 512, 512), (u64::MAX / 512, 512)] {
++            let (job, answer) = request(&mem, VIRTIO_BLK_T_OUT, sector, &vec![0x22; len], 0);
++            run(&requests, job, true);
++            assert_eq!(
++                mem.read_obj::<u8>(answer).unwrap(),
++                VIRTIO_BLK_S_IOERR as u8
++            );
++        }
++        assert!(fs::read(file.path()).unwrap() == [0x11; 0x20000]);
++    }
++
++    #[test]
++    fn a_pool_finishes_its_requests_before_it_ends() {
++        let mem = GuestMemoryMmap::from_ranges(&[(TABLE, 0x10000)]).unwrap();
++        let queue = VirtQueue::new(TABLE, &mem, 16);
++        let requests = requests(&mem, &queue, disk(&[0x11; 1024]).1);
++        let pool = Pool::new(2, &requests);
++        for _ in 0..8 {
++            let (job, _) = request(&mem, VIRTIO_BLK_T_IN, 1, &[], 512);
++            requests.handle(job, pool.jobs.as_ref());
++        }
++        drop(pool);
++        assert_eq!(queue.used.idx.get(), 8);
++    }
++
++    #[test]
+     fn explicit_read_pool_size_requires_enough_available_parallelism() {
+         assert_eq!(
+             resolve_read_pool_size(NonZeroUsize::new(4), Some(4)),
+@@ -808,89 +695,6 @@
+     }
+ 
+     #[test]
+-    fn read_completion_uses_snapshot_and_copies_data_before_status() {
+-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+-        let permit = ReadBufferPermit::try_acquire(4).unwrap();
+-        let chain = create_descriptor_chain(
+-            &mem,
+-            GuestAddress(0),
+-            GuestAddress(0x100),
+-            vec![(DescriptorType::Readable, 8), (DescriptorType::Writable, 5)],
+-            0,
+-        )
+-        .unwrap();
+-        let buffers: Vec<_> = chain
+-            .into_iter()
+-            .writable()
+-            .map(|desc| (desc.addr, desc.len))
+-            .collect();
+-        mem.write_slice(&[0; 32], GuestAddress(0)).unwrap();
+-
+-        let used = write_read_completion(
+-            &mem,
+-            ReadCompletion {
+-                job: ReadJob {
+-                    head_index: 0,
+-                    sector: 0,
+-                    data_len: 4,
+-                    buffers,
+-                    _buffer_permit: permit,
+-                },
+-                data: Some(vec![0x11, 0x22, 0x33, 0x44]),
+-            },
+-        );
+-
+-        assert_eq!(used, (0, 5));
+-        let mut data = [0; 4];
+-        let mut status = [0; 1];
+-        mem.read_slice(&mut data, GuestAddress(0x108)).unwrap();
+-        mem.read_slice(&mut status, GuestAddress(0x10c)).unwrap();
+-        assert_eq!(data, [0x11, 0x22, 0x33, 0x44]);
+-        assert_eq!(status, [VIRTIO_BLK_S_OK as u8]);
+-    }
+-
+-    #[test]
+-    fn failed_read_completion_writes_status_after_data_region() {
+-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+-        let chain = create_descriptor_chain(
+-            &mem,
+-            GuestAddress(0),
+-            GuestAddress(0x100),
+-            vec![
+-                (DescriptorType::Readable, 8),
+-                (DescriptorType::Writable, 4),
+-                (DescriptorType::Writable, 1),
+-            ],
+-            0,
+-        )
+-        .unwrap();
+-        let buffers: Vec<_> = chain
+-            .into_iter()
+-            .writable()
+-            .map(|desc| (desc.addr, desc.len))
+-            .collect();
+-
+-        let used = write_read_completion(
+-            &mem,
+-            ReadCompletion {
+-                job: ReadJob {
+-                    head_index: 0,
+-                    sector: 0,
+-                    data_len: 4,
+-                    buffers,
+-                    _buffer_permit: ReadBufferPermit::try_acquire(4).unwrap(),
+-                },
+-                data: None,
+-            },
+-        );
+-
+-        assert_eq!(used, (0, 1));
+-        let mut status = [0; 1];
+-        mem.read_slice(&mut status, GuestAddress(0x10c)).unwrap();
+-        assert_eq!(status, [VIRTIO_BLK_S_IOERR as u8]);
+-    }
+-
+-    #[test]
+     fn sector_offset_overflow_is_rejected() {
+         // 2^55 * 512 wraps to 0.
+         let range = DiscardWriteData {
+@@ -903,32 +707,17 @@
+             (VIRTIO_BLK_T_WRITE_ZEROES, 0, range.as_slice().to_vec()),
+             (VIRTIO_BLK_T_DISCARD, 0, range.as_slice().to_vec()),
+         ] {
+-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+-            mem.write_slice(&body, GuestAddress(0x100)).unwrap();
+-            let chain = create_descriptor_chain(
+-                &mem,
+-                GuestAddress(0),
+-                GuestAddress(0x100),
+-                vec![
+-                    (DescriptorType::Readable, body.len() as u32),
+-                    (DescriptorType::Writable, 1),
+-                ],
+-                0,
+-            )
+-            .unwrap();
+-            let mut reader = Reader::new(&mem, chain.clone()).unwrap();
+-            let mut writer = Writer::new(&mem, chain).unwrap();
+-            let disk = test_disk(false);
+-            let header = RequestHeader {
+-                request_type,
+-                sector,
+-                ..Default::default()
+-            };
+-
+-            assert!(BlockWorker::process_request(header, &mut reader, &mut writer, &disk).is_err());
+-            let mut data = [0u8; 512];
+-            disk.file.read().unwrap().read(&mut data[..], 0).unwrap();
+-            assert_eq!(data, [0x11; 512]);
++            let mem = GuestMemoryMmap::from_ranges(&[(TABLE, 0x10000)]).unwrap();
++            let queue = VirtQueue::new(TABLE, &mem, 16);
++            let (file, disk) = disk(&[0x11; 512]);
++            let requests = requests(&mem, &queue, disk);
++            let (job, answer) = request(&mem, request_type, sector, &body, 0);
++            run(&requests, job, false);
++            assert_eq!(
++                mem.read_obj::<u8>(answer).unwrap(),
++                VIRTIO_BLK_S_IOERR as u8
++            );
++            assert_eq!(fs::read(file.path()).unwrap(), [0x11; 512]);
+         }
+     }
+ }
+--- krun-devices/src/virtio/descriptor_utils.rs
++++ krun-devices/src/virtio/descriptor_utils.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2019 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::cmp;
+ use std::collections::VecDeque;
+@@ -180,6 +181,31 @@
+     }
+ }
+ 
++fn guest_slices<'a>(
++    mem: &'a GuestMemoryMmap,
++    buffers: impl IntoIterator<Item = (GuestAddress, u32)>,
++) -> Result<VecDeque<VolatileSlice<'a>>> {
++    let mut total_len: usize = 0;
++    buffers
++        .into_iter()
++        .map(|(addr, len)| {
++            // Verify that summing the descriptor sizes does not overflow.
++            // This can happen if a driver tricks a device into reading or writing more data
++            // than fits in a `usize`.
++            total_len = total_len
++                .checked_add(len as usize)
++                .ok_or(Error::DescriptorChainOverflow)?;
++
++            let region = mem.find_region(addr).ok_or(Error::FindMemoryRegion)?;
++            let offset = addr.checked_sub(region.start_addr().raw_value()).unwrap();
++            region
++                .deref()
++                .get_slice(offset.raw_value() as usize, len as usize)
++                .map_err(Error::VolatileMemoryError)
++        })
++        .collect()
++}
++
+ /// Provides high-level interface over the sequence of memory regions
+ /// defined by readable descriptors in the descriptor chain.
+ ///
+@@ -195,32 +221,23 @@
+ impl<'a> Reader<'a> {
+     /// Construct a new Reader wrapper over `desc_chain`.
+     pub fn new(mem: &'a GuestMemoryMmap, chain: DescriptorChain<'a>) -> Result<Reader<'a>> {
+-        let mut total_len: usize = 0;
+-        let buffers = chain
+-            .into_iter()
+-            .readable()
+-            .map(|desc| {
+-                // Verify that summing the descriptor sizes does not overflow.
+-                // This can happen if a driver tricks a device into reading more data than
+-                // fits in a `usize`.
+-                total_len = total_len
+-                    .checked_add(desc.len as usize)
+-                    .ok_or(Error::DescriptorChainOverflow)?;
++        Self::from_guest_buffers(
++            mem,
++            chain
++                .into_iter()
++                .readable()
++                .map(|desc| (desc.addr, desc.len)),
++        )
++    }
+ 
+-                let region = mem.find_region(desc.addr).ok_or(Error::FindMemoryRegion)?;
+-                let offset = desc
+-                    .addr
+-                    .checked_sub(region.start_addr().raw_value())
+-                    .unwrap();
+-                region
+-                    .deref()
+-                    .get_slice(offset.raw_value() as usize, desc.len as usize)
+-                    .map_err(Error::VolatileMemoryError)
+-            })
+-            .collect::<Result<VecDeque<VolatileSlice<'a>>>>()?;
++    /// Construct a Reader from guest memory buffers previously captured from a descriptor chain.
++    pub(crate) fn from_guest_buffers(
++        mem: &'a GuestMemoryMmap,
++        buffers: impl IntoIterator<Item = (GuestAddress, u32)>,
++    ) -> Result<Reader<'a>> {
+         Ok(Reader {
+             buffer: DescriptorChainConsumer {
+-                buffers,
++                buffers: guest_slices(mem, buffers)?,
+                 bytes_consumed: 0,
+             },
+         })
+@@ -429,29 +446,9 @@
+         mem: &'a GuestMemoryMmap,
+         buffers: impl IntoIterator<Item = (GuestAddress, u32)>,
+     ) -> Result<Writer<'a>> {
+-        let mut total_len: usize = 0;
+-        let buffers = buffers
+-            .into_iter()
+-            .map(|(addr, len)| {
+-                // Verify that summing the descriptor sizes does not overflow.
+-                // This can happen if a driver tricks a device into writing more data than
+-                // fits in a `usize`.
+-                total_len = total_len
+-                    .checked_add(len as usize)
+-                    .ok_or(Error::DescriptorChainOverflow)?;
+-
+-                let region = mem.find_region(addr).ok_or(Error::FindMemoryRegion)?;
+-                let offset = addr.checked_sub(region.start_addr().raw_value()).unwrap();
+-                region
+-                    .deref()
+-                    .get_slice(offset.raw_value() as usize, len as usize)
+-                    .map_err(Error::VolatileMemoryError)
+-            })
+-            .collect::<Result<VecDeque<VolatileSlice<'a>>>>()?;
+-
+         Ok(Writer {
+             buffer: DescriptorChainConsumer {
+-                buffers,
++                buffers: guest_slices(mem, buffers)?,
+                 bytes_consumed: 0,
+             },
+         })
+--- krun-devices/src/virtio/file_traits.rs
++++ krun-devices/src/virtio/file_traits.rs
+@@ -1,6 +1,7 @@
+ // Copyright 2018 The Chromium OS Authors. All rights reserved.
+ // Use of this source code is governed by a BSD-style license that can be
+ // found in the LICENSE file.
++// Changed for Coble: see patches/krun-devices.patch.
+ 
+ use std::fs::File;
+ use std::io::{Error, ErrorKind, Result};
+@@ -619,7 +620,12 @@
+             .len()
+             .try_into()
+             .map_err(|e| Error::new(ErrorKind::InvalidData, e))?;
+-        self.file.write().unwrap().writev(iovec, offset)?;
++        if self.direct().is_some() {
++            // Writes to a raw image move nothing else, so they can go on side by side.
++            self.file.read().unwrap().writev(iovec, offset)?;
++        } else {
++            self.file.write().unwrap().writev(iovec, offset)?;
++        }
+         Ok(full_length)
+     }
  }
 --- krun-devices/src/virtio/fs/fuse.rs
 +++ krun-devices/src/virtio/fs/fuse.rs
@@ -884,7 +2365,7 @@
                  Ok(size) => {
                      if size == 0 {
                          break;
-@@ -1048,15 +1454,44 @@
+@@ -1048,15 +1454,48 @@
          }
  
          let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
@@ -903,7 +2384,11 @@
 +        if flags & libc::O_TRUNC != 0 {
 +            data.touch();
 +        }
-+        let watched = data.watched.load(Ordering::Relaxed);
++        let mut watched = data.watched.load(Ordering::Relaxed);
++        if directory && !watched && watch::is_below_root(data.dev, &file.read().unwrap()) {
++            data.watched.store(true, Ordering::Relaxed);
++            watched = true;
++        }
 +        // Listing a directory again is much cheaper than asking for each file in it.
 +        let recent = |at: &Instant| at.elapsed() < self.cfg.attr_timeout;
 +        let st = host_stat(&file.read().unwrap());
@@ -936,7 +2421,7 @@
              CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
              CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
              CachePolicy::Always => OpenOptions::KEEP_CACHE,
-@@ -1096,134 +1531,276 @@
+@@ -1096,134 +1535,276 @@
      }
  
      fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
@@ -1299,7 +2784,7 @@
              }
              Err(linux_error(err))
          }
-@@ -1274,7 +1851,7 @@
+@@ -1274,7 +1855,7 @@
              }
  
              unsafe { libc::close(fd) };
@@ -1308,7 +2793,7 @@
          }
      }
  
-@@ -1313,7 +1890,7 @@
+@@ -1313,7 +1894,7 @@
              let ihandle = InodeHandle::Path(c_path);
              set_secctx(&ihandle, secctx, false)?
          };
@@ -1317,7 +2802,7 @@
      }
  
      fn parse_open_flags(&self, flags: i32) -> i32 {
-@@ -1489,6 +2066,7 @@
+@@ -1489,6 +2070,7 @@
                  == refcount
              {
                  if new_count == 0 {
@@ -1325,7 +2810,7 @@
                      // If we have unlinked this inode, we have opened a file descriptor to be
                      // able to operate on it without a path. Close it now.
                      let fd = data.unlinked_fd.load(Ordering::Acquire);
-@@ -1548,6 +2126,10 @@
+@@ -1548,6 +2130,10 @@
  
          let mut inodes = self.inodes.write().unwrap();
  
@@ -1336,7 +2821,7 @@
          // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
          inodes.insert(
              fuse::ROOT_ID,
-@@ -1555,14 +2137,7 @@
+@@ -1555,14 +2141,7 @@
                  ino: st.st_ino,
                  dev: st.st_dev,
              },
@@ -1352,7 +2837,7 @@
          );
  
          let mut opts = FsOptions::empty();
-@@ -1610,74 +2185,7 @@
+@@ -1610,74 +2189,7 @@
      }
  
      fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -1428,7 +2913,7 @@
      }
  
      fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
-@@ -1733,6 +2241,7 @@
+@@ -1733,6 +2245,7 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
          if res == 0 {
@@ -1436,7 +2921,7 @@
              let ihandle = InodeHandle::Path(c_path);
              // Set security context
              if let Some(secctx) = extensions.secctx {
-@@ -1749,14 +2258,14 @@
+@@ -1749,14 +2262,14 @@
                      Some(mode & !umask),
                  )?;
              }
@@ -1455,7 +2940,7 @@
      }
  
      fn readdir<F>(
-@@ -1777,7 +2286,8 @@
+@@ -1777,7 +2290,8 @@
              handle,
              size,
              offset,
@@ -1465,7 +2950,7 @@
                  if may_have_override {
                      if path.is_empty() {
                          path = self.name_to_path(inode, c"")?.into_bytes();
-@@ -1815,11 +2325,24 @@
+@@ -1815,11 +2329,24 @@
      where
          F: FnMut(DirEntry, Entry) -> io::Result<usize>,
      {
@@ -1495,7 +2980,7 @@
                  // A name removed since the directory was read still lists, without attributes,
                  // instead of ending the reply early.
                  Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-@@ -1827,6 +2350,8 @@
+@@ -1827,6 +2354,8 @@
                  }
                  Err(e) => return Err(e),
              };
@@ -1504,7 +2989,7 @@
              dir_entry.type_ = u32::from(mode_to_dir_type(entry.attr.st_mode));
              let looked_up = entry.inode;
              match add_entry(dir_entry, entry) {
-@@ -1905,7 +2430,7 @@
+@@ -1905,7 +2434,7 @@
              )
          };
          if fd < 0 {
@@ -1513,7 +2998,7 @@
          }
          let ihandle = InodeHandle::Fd(fd);
  
-@@ -1938,29 +2463,35 @@
+@@ -1938,29 +2467,35 @@
          // Safe because we just opened this fd.
          let file = Arc::new(RwLock::new(unsafe { File::from_raw_fd(fd) }));
  
@@ -1560,7 +3045,7 @@
      }
  
      fn read<W: io::Write + ZeroCopyWriter>(
-@@ -1975,14 +2506,7 @@
+@@ -1975,14 +2510,7 @@
          _flags: u32,
      ) -> io::Result<usize> {
          debug!("read: {inode:?}");
@@ -1576,7 +3061,7 @@
  
          // This is safe because write_from uses preadv64, so the underlying file descriptor
          // offset is not affected by this operation.
-@@ -2003,16 +2527,10 @@
+@@ -2003,16 +2531,10 @@
          kill_priv: bool,
          flags: u32,
      ) -> io::Result<usize> {
@@ -1595,7 +3080,7 @@
          // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared
          // mapping lands at its offset like it should. The guest's own appends must land
          // after anything the host appended in the meantime, though, so send them through
-@@ -2051,6 +2569,15 @@
+@@ -2051,6 +2573,15 @@
              }
          }
  
@@ -1611,7 +3096,7 @@
          result
      }
  
-@@ -2072,22 +2599,32 @@
+@@ -2072,22 +2603,32 @@
          valid: SetattrValid,
      ) -> io::Result<(bindings::stat64, Duration)> {
          // If we have a handle then use it otherwise get a new fd from the inode.
@@ -1655,7 +3140,7 @@
          if valid.contains(SetattrValid::MODE) {
              set_stat(
                  &ctx,
-@@ -2096,7 +2633,8 @@
+@@ -2096,7 +2637,8 @@
                  None,
                  None,
                  Some(attr.st_mode as u32),
@@ -1665,7 +3150,7 @@
          }
  
          if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
-@@ -2214,21 +2752,29 @@
+@@ -2214,21 +2756,29 @@
              }
  
              // Safe because this doesn't modify any memory and we check the return value.
@@ -1703,7 +3188,7 @@
      }
  
      fn rename(
-@@ -2256,6 +2802,9 @@
+@@ -2256,6 +2806,9 @@
  
          let old_cpath = self.name_to_path(olddir, oldname)?;
          let new_cpath = self.name_to_path(newdir, newname)?;
@@ -1713,7 +3198,7 @@
  
          // macOS addresses inodes by their volfs path ("/.vol/{dev}/{ino}"),
          // which only resolves while the inode still has a directory entry. A
-@@ -2270,44 +2819,31 @@
+@@ -2270,44 +2823,31 @@
          // it *before* the rename, while its entry still exists. RENAME_SWAP
          // keeps both inodes linked and RENAME_EXCL never overwrites, so skip
          // those; best-effort otherwise (a non-overwriting rename finds nothing).
@@ -1771,7 +3256,7 @@
  
              if ((flags as i32) & bindings::LINUX_RENAME_WHITEOUT) != 0 {
                  let (host_mode, complete) = match self.cfg.semantics {
-@@ -2343,12 +2879,17 @@
+@@ -2343,12 +2883,17 @@
                  }
              }
  
@@ -1791,7 +3276,7 @@
                  // The rename failed; nothing was overwritten. Drop the fd.
                  unsafe { libc::close(fd) };
              }
-@@ -2366,6 +2907,7 @@
+@@ -2366,6 +2911,7 @@
          umask: u32,
          extensions: Extensions,
      ) -> io::Result<Entry> {
@@ -1799,7 +3284,7 @@
          match self.cfg.semantics {
              PermissionSemantics::LinuxComplete => {
                  self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
-@@ -2393,9 +2935,16 @@
+@@ -2393,9 +2939,16 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
          if res == 0 {
@@ -1818,7 +3303,7 @@
          }
      }
  
-@@ -2412,6 +2961,7 @@
+@@ -2412,6 +2965,7 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
          if res == 0 {
@@ -1826,7 +3311,7 @@
              let ihandle = InodeHandle::Path(c_path);
  
              // Set security context
-@@ -2419,7 +2969,7 @@
+@@ -2419,7 +2973,7 @@
                  set_secctx(&ihandle, secctx, true)?
              };
  
@@ -1835,7 +3320,7 @@
              if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                  let mode = libc::S_IFLNK | 0o777;
                  set_stat(
-@@ -2436,7 +2986,7 @@
+@@ -2436,7 +2990,7 @@
              }
              Ok(entry)
          } else {
@@ -1844,7 +3329,7 @@
          }
      }
  
-@@ -2456,46 +3006,13 @@
+@@ -2456,46 +3010,13 @@
              },
          };
          if res < 0 {
@@ -1892,7 +3377,7 @@
      fn fsync(
          &self,
          _ctx: Context,
-@@ -2503,14 +3020,7 @@
+@@ -2503,14 +3024,7 @@
          _datasync: bool,
          handle: Handle,
      ) -> io::Result<()> {
@@ -1908,7 +3393,7 @@
  
          let fd = data.file.write().unwrap().as_raw_fd();
  
-@@ -2647,6 +3157,7 @@
+@@ -2647,6 +3161,7 @@
          };
  
          if res == 0 {
@@ -1916,7 +3401,7 @@
              Ok(())
          } else {
              Err(linux_error(io::Error::last_os_error()))
-@@ -2821,6 +3332,7 @@
+@@ -2821,6 +3336,7 @@
              InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
          };
          if res == 0 {
@@ -1924,7 +3409,7 @@
              Ok(())
          } else {
              Err(linux_error(io::Error::last_os_error()))
-@@ -2836,14 +3348,8 @@
+@@ -2836,14 +3352,8 @@
          offset: u64,
          length: u64,
      ) -> io::Result<()> {
@@ -1941,7 +3426,7 @@
  
          let fd = data.file.write().unwrap().as_raw_fd();
  
-@@ -2930,14 +3436,7 @@
+@@ -2930,14 +3440,7 @@
          offset: u64,
          whence: u32,
      ) -> io::Result<u64> {
@@ -1959,13 +3444,18 @@
          // in Linux vs. macOS, which means we can't support them.
 --- krun-devices/src/virtio/fs/macos/watch.rs
 +++ krun-devices/src/virtio/fs/macos/watch.rs
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,111 @@
 +// Changed for Coble: see patches/krun-devices.patch.
 +
 +//! Folders whose changes the embedder follows, for example with FSEvents, and passes on to the
 +//! guest. The guest may then keep what it learned below them for much longer.
 +
-+use std::collections::BTreeSet;
++use std::collections::BTreeMap;
++use std::ffi::{CStr, OsStr};
++use std::fs::File;
++use std::os::fd::AsRawFd;
++use std::os::unix::ffi::OsStrExt;
++use std::path::{Path, PathBuf};
 +use std::sync::atomic::{AtomicU64, Ordering};
 +use std::sync::{RwLock, Weak};
 +use std::time::Duration;
@@ -1975,19 +3465,20 @@
 +/// Cache time below a watched folder. It bounds how long a change nobody reported goes unnoticed.
 +pub(super) const LONG: Duration = Duration::from_secs(60);
 +
-+static ROOTS: RwLock<BTreeSet<(i32, u64)>> = RwLock::new(BTreeSet::new());
++static ROOTS: RwLock<BTreeMap<(i32, u64), PathBuf>> = RwLock::new(BTreeMap::new());
 +static SHARES: RwLock<Vec<Weak<Inodes>>> = RwLock::new(Vec::new());
 +static CHANGES: AtomicU64 = AtomicU64::new(0);
 +
-+/// Replaces the watched folders, given as (device, inode). Start watching a folder before adding
-+/// it here. After removing one, make the guest drop its caches: they may still be long-lived.
-+pub fn set_roots(roots: BTreeSet<(i32, u64)>) {
++/// Replaces the watched folders, given as (device, inode) and real path. Start watching a folder
++/// before adding it here. After removing one, make the guest drop its caches: they may still be
++/// long-lived.
++pub fn set_roots(roots: BTreeMap<(i32, u64), PathBuf>) {
 +    let mut current = ROOTS.write().unwrap();
-+    let removed = !current.is_subset(&roots);
++    let removed = !current.keys().all(|root| roots.contains_key(root));
 +    *current = roots;
 +    for inodes in SHARES.read().unwrap().iter().filter_map(Weak::upgrade) {
 +        for data in inodes.read().unwrap().values() {
-+            if current.contains(&(data.dev, data.ino)) {
++            if current.contains_key(&(data.dev, data.ino)) {
 +                data.watched.store(true, Ordering::Relaxed);
 +            } else if removed {
 +                // Lookups from a remaining root set it again on their way down.
@@ -2012,11 +3503,58 @@
 +}
 +
 +pub(super) fn is_root(dev: i32, ino: u64) -> bool {
-+    ROOTS.read().unwrap().contains(&(dev, ino))
++    ROOTS.read().unwrap().contains_key(&(dev, ino))
++}
++
++/// Whether an open folder is below a root. A container can enter its working directory before that
++/// is watched, and nobody looks the directory up again as long as something runs in it.
++pub(super) fn is_below_root(dev: i32, folder: &File) -> bool {
++    let roots = ROOTS.read().unwrap();
++    let mut roots = roots.iter().filter(|((d, _), _)| *d == dev).peekable();
++    if roots.peek().is_none() {
++        return false;
++    }
++    let mut path = [0u8; libc::PATH_MAX as usize];
++    // Safe because the call writes at most PATH_MAX bytes, and the buffer lives longer.
++    let res = unsafe { libc::fcntl(folder.as_raw_fd(), libc::F_GETPATH, path.as_mut_ptr()) };
++    let Ok(path) = CStr::from_bytes_until_nul(&path) else {
++        return false;
++    };
++    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
++    res == 0 && roots.any(|(_, root)| path.starts_with(root))
 +}
 +
 +pub(super) fn add_share(inodes: Weak<Inodes>) {
 +    SHARES.write().unwrap().push(inodes);
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::fs;
++    use std::os::unix::fs::MetadataExt;
++
++    #[test]
++    fn knows_folders_below_a_root_by_their_path() {
++        let parent = std::env::temp_dir().join(format!("krun-roots-{}", std::process::id()));
++        fs::create_dir_all(parent.join("root/a/b")).unwrap();
++        fs::create_dir_all(parent.join("root2")).unwrap();
++        let root = fs::canonicalize(parent.join("root")).unwrap();
++        let st = fs::metadata(&root).unwrap();
++        let dev = st.dev() as i32;
++        let below = |name: &str| is_below_root(dev, &File::open(parent.join(name)).unwrap());
++
++        assert!(!below("root/a"));
++        set_roots(BTreeMap::from([((dev, st.ino()), root)]));
++        assert!(below("root") && below("root/a") && below("root/a/b"));
++        assert!(!below("root2") && !below(""));
++        assert!(!is_below_root(
++            dev + 1,
++            &File::open(parent.join("root/a")).unwrap()
++        ));
++        set_roots(BTreeMap::new());
++        fs::remove_dir_all(&parent).unwrap();
++    }
 +}
 --- krun-devices/src/virtio/fs/worker.rs
 +++ krun-devices/src/virtio/fs/worker.rs

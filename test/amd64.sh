@@ -12,6 +12,12 @@ RUN apk add --no-cache gcc musl-dev go && ls -A /root > /left-behind
 IMAGE
 ok "architecture" "$(run $tag uname -m)" x86_64
 ok "nothing left behind in a new image" "$(run $tag cat /left-behind)" ""
+# The translator runs a setuid program with root's rights, so it must not take orders from whoever starts it:
+# where to write a log, which file to run instead.
+ok "setuid programs take no orders" "$(run $tag sh -c '
+printf "#include <stdio.h>\n#include <unistd.h>\nint main() { printf(\"%%d \", geteuid()); }" | gcc -x c -o /bin/rooted - && chmod 4755 /bin/rooted
+su -s /bin/sh nobody -c "FEX_SILENTLOG=0 FEX_OUTPUTLOG=/etc/log rooted; FEX_EXECVEFD=7 rooted 7</bin/echo; QEMU_LOG=page QEMU_LOG_FILENAME=/etc/log rooted"
+ls /etc/log 2>/dev/null')" "0 0 0 "
 ok "go run, goroutines and garbage collection" "$(run $tag sh -c 'cd /tmp && cat > m.go && go run m.go' <<'GO'
 package main
 

@@ -1,6 +1,7 @@
 //! Guest PID 1. Boots from an initramfs, turns the VM into a container host and bridges vsock
 //! to the engine. Linux only: the host binary embeds the cross-compiled result.
 
+mod kubelet;
 mod names;
 mod proto;
 
@@ -20,7 +21,7 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicI32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed},
         mpsc::{Sender, channel},
     },
     thread,
@@ -40,7 +41,10 @@ static EXITS: Mutex<BTreeMap<i32, Sender<i32>>> = Mutex::new(BTreeMap::new());
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn main() {
-    if std::env::args().next().is_some_and(|name| name.ends_with("/socat")) {
+    if std::env::args()
+        .next()
+        .is_some_and(|name| name.ends_with("/socat"))
+    {
         return socat();
     }
     // SAFETY: no other thread exists yet. The kernel starts PID 1 without a PATH.
@@ -129,6 +133,16 @@ fn boot() -> io::Result<()> {
     std::os::unix::fs::chroot(".")?;
     std::env::set_current_dir("/")?;
 
+    // The kernel leaves these to the programs that come after it.
+    for (name, open) in [
+        ("fd", ""),
+        ("stdin", "/0"),
+        ("stdout", "/1"),
+        ("stderr", "/2"),
+    ] {
+        std::os::unix::fs::symlink(format!("/proc/self/fd{open}"), format!("/dev/{name}"))?;
+    }
+
     // Bind-propagation options in containers need a shared root.
     mount("", "/", "", libc::MS_REC | libc::MS_SHARED, "")?;
     for (src, dst, data) in [
@@ -196,8 +210,25 @@ fn boot() -> io::Result<()> {
         let failed = io::Error::last_os_error;
         soft(what, if r == 0 { Ok(()) } else { Err(failed()) });
     }
-    // Namespace teardown waits for RCU grace periods; expediting them is most of `docker run`.
-    soft("rcu_expedited", fs::write("/sys/kernel/rcu_expedited", "1"));
+    for (key, value) in [
+        // Namespace teardown waits for RCU grace periods; expediting them is most of `docker run`.
+        ("kernel/rcu_expedited", "1"),
+        // Taking down a container's network also waits for two ordinary ones. They look right away whether all
+        // processors are done, not after three ticks: `docker rm -f` takes 17 ms less.
+        ("module/rcutree/parameters/jiffies_till_first_fqs", "0"),
+        ("module/rcutree/parameters/jiffies_till_next_fqs", "1"),
+        // The Mac puts the disks' work in order.
+        ("block/vda/queue/scheduler", "none"),
+        ("block/vdb/queue/scheduler", "none"),
+        // Memory comes in pieces as large as the Mac's pages, see `thp_anon` in vm.rs. To look for what could still be
+        // put together costs more than it gives, so that never happens.
+        (
+            "kernel/mm/transparent_hugepage/khugepaged/scan_sleep_millisecs",
+            "4000000000",
+        ),
+    ] {
+        soft(key, fs::write(format!("/sys/{key}"), value));
+    }
     // amd64 images. F keeps the interpreter open, so containers don't need it in their rootfs.
     let emulator = match config.lines().any(|l| l == "amd64 qemu") {
         true => "qemu-x86_64",
@@ -321,6 +352,7 @@ fn engine(settings: &[u8]) -> io::Result<()> {
         .env("TMPDIR", "/run") // /tmp is the Mac's
         .spawn()?;
     CONTAINERD.store(containerd.id() as i32, Relaxed);
+    soft("the kubelet's socket", kubelet::start());
     let gateway = names::mac().to_string();
     let mut args = vec!["-H", "unix:///run/docker.sock"];
     args.extend(["--containerd", CONTAINERD_SOCK, "--log-level", "warn"]);
@@ -362,13 +394,17 @@ fn wait_for(path: &str) {
     }
 }
 
-/// Gives memory back to the Mac that the VM only uses to cache files: what nobody read lately, half a
-/// minute after the last file came in, and most of the rest once all has been idle for one.
+/// Gives memory back to the Mac that the VM only uses to cache files: nearly all of it once the VM has
+/// been idle for a minute. While it works, what nobody read lately, half a minute after the last file
+/// came in. What returns right after that is in use, so it stays. That counts less and less, in case
+/// that it was a mistake.
 // ponytail: all at once. In steps guided by /proc/pressure/memory (off now, `psi=1` turns it on), if a
 // workload has to read much again.
 fn trim() {
     const KEEP: u64 = 48 << 10; // the engine's own programs, so that it answers quickly
+    const WORTH_IT: u64 = 32 << 10;
     let (mut quiet, mut idle, mut cached, mut busy) = (0, 0, 0, 0);
+    let (mut needed, mut trimmed) = ([0; 2], [false; 2]); // for each of the two steps
     loop {
         thread::sleep(Duration::from_secs(10));
         let kb = |key| numbers("/proc/meminfo", key).first().copied().unwrap_or(0);
@@ -378,18 +414,32 @@ fn trim() {
         // user nice system idle iowait irq softirq, in 1/100 s
         let cpu = numbers("/proc/stat", "cpu ");
         let ticks = cpu.iter().take(3).chain(cpu.iter().skip(5).take(2)).sum();
-        idle = if quiet == 0 || ticks > busy + 100 {
-            0
-        } else {
-            idle + 1
-        };
+        let working = ticks > busy + 300; // a cluster at rest needs up to 200
         busy = ticks;
-        let surplus = match (quiet, idle) {
-            (_, 6) => (kb("Active(file):") + kb("Inactive(file):")).saturating_sub(KEEP),
-            (3, _) => kb("Inactive(file):"),
+        if working {
+            read_around(u32::MAX);
+        }
+        idle = if quiet == 0 || working { 0 } else { idle + 1 };
+        needed = needed.map(|kb: u64| kb - kb / 512);
+        let all = match (quiet, idle) {
+            (_, 6..) => true,
+            (3.., 0) => false,
             _ => continue,
         };
-        if surplus > 32 << 10 {
+        let (needed, trimmed) = (&mut needed[all as usize], &mut trimmed[all as usize]);
+        let (active, inactive) = (kb("Active(file):"), kb("Inactive(file):"));
+        if std::mem::take(trimmed) {
+            *needed = active + inactive;
+        }
+        let surplus = match all {
+            true => (active + inactive).saturating_sub(KEEP),
+            false => inactive,
+        };
+        if surplus > WORTH_IT && active + inactive > *needed + WORTH_IT {
+            *trimmed = true;
+            if all {
+                read_around(4);
+            }
             // Fails with EAGAIN if it frees less than asked for.
             let _ = fs::write(
                 "/sys/fs/cgroup/memory.reclaim",
@@ -398,6 +448,21 @@ fn trim() {
             // Only whole free blocks of 512 kB go back to the Mac.
             soft("compact", fs::write("/proc/sys/vm/compact_memory", "1"));
         }
+    }
+}
+
+/// How many pages around the one that a program needs are read from its file. Many let it start fast.
+/// Few, while all is idle, bring back only what is in use, a third of these files.
+fn read_around(pages: u32) {
+    static NOW: AtomicU32 = AtomicU32::new(u32::MAX);
+    if NOW.swap(pages, Relaxed) != pages {
+        soft(
+            "mmap_around",
+            fs::write(
+                "/sys/module/filemap/parameters/mmap_around",
+                pages.to_string(),
+            ),
+        );
     }
 }
 
@@ -461,6 +526,7 @@ fn poweroff() -> ! {
 // Host channels
 
 fn docker(client: OwnedFd) {
+    read_around(u32::MAX);
     wait_for(DOCKER_SOCK);
     match UnixStream::connect(DOCKER_SOCK) {
         Ok(engine) => pump(client, engine.into()),

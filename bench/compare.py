@@ -35,12 +35,12 @@ services:
     depends_on: {{db: {{condition: service_healthy}}}}
   cache:
     image: {REDIS}
-    healthcheck: {{test: [CMD, redis-cli, ping], interval: 1s, retries: 30}}
+    healthcheck: {{test: [CMD, redis-cli, ping], interval: 100ms, retries: 300}}
   db:
     image: {POSTGRES}
     environment: {{POSTGRES_PASSWORD: example}}
     volumes: ["db:/var/lib/postgresql/data"]
-    healthcheck: {{test: [CMD-SHELL, pg_isready -U postgres], interval: 1s, retries: 60}}
+    healthcheck: {{test: [CMD-SHELL, pg_isready -U postgres], interval: 100ms, retries: 600}}
 volumes: {{db: {{}}}}
 """
 LOOP = "import time; t = time.time(); s = 0\nfor i in range(10_000_000): s += i\nprint(time.time() - t)"
@@ -97,11 +97,11 @@ def article(engine):
         test, ms = line.split()
         note(f"article: {test}, ms", engine, float(ms))
     start = time.monotonic()
-    docker(engine, "run", "-d", "--name", "coble-bench", "-e", "POSTGRES_PASSWORD=example", "--health-retries", "60",
-           "--health-cmd", "pg_isready -U postgres", "--health-interval", "1s", POSTGRES)
+    docker(engine, "run", "-d", "--name", "coble-bench", "-e", "POSTGRES_PASSWORD=example", "--health-retries", "600",
+           "--health-cmd", "pg_isready -U postgres", "--health-interval", "100ms", POSTGRES)
     try:
         while docker(engine, "inspect", "-f", "{{.State.Health.Status}}", "coble-bench").strip() != "healthy":
-            time.sleep(0.2)
+            time.sleep(0.02)
         note("article: PostgreSQL until healthy, ms", engine, (time.monotonic() - start) * 1000)
     finally:
         docker(engine, "rm", "-f", "-v", "coble-bench")

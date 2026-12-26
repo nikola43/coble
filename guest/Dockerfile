@@ -7,6 +7,7 @@
 ARG KERNEL_TAG=v6.1.1-7.3.8
 ARG LIBKRUNFW_REV=01b998d40d69b9386093a3d11bd75d19a988c463
 ARG FEX_TAG=FEX-2612.1
+ARG CRUN_VERSION=1.32
 
 FROM debian:trixie-slim AS kernel
 ARG KERNEL_TAG LIBKRUNFW_REV
@@ -48,8 +49,21 @@ RUN git apply /tmp/fex.patch \
  && ninja -C /build FEX | tail -n 1 \
  && ! readelf -lW /build/Bin/FEX | grep INTERP
 
+# Starts containers. It does what runc does, in C instead of Go: 12 ms less for `docker exec`, 19 for `docker run`.
+FROM alpine:3.25 AS crun
+ARG CRUN_VERSION
+RUN apk add --no-cache build-base python3 argp-standalone linux-headers json-c-dev libcap-dev libcap-static \
+      libseccomp-dev libseccomp-static
+ADD --checksum=sha256:7ee9404fddd0def1ad6d2e9de9db0e0afb998a14919d9320447122611386b2bb \
+      https://github.com/containers/crun/releases/download/$CRUN_VERSION/crun-$CRUN_VERSION.tar.gz /src.tar.gz
+WORKDIR /src
+COPY crun.patch /tmp/
+RUN tar xzf /src.tar.gz --strip-components=1 && patch -p1 < /tmp/crun.patch \
+ && ./configure --quiet --disable-systemd --disable-shared --enable-static LDFLAGS=-static-libgcc \
+ && make -s -j"$(nproc)" LDFLAGS=-all-static >/dev/null && strip crun && ! readelf -lW crun | grep INTERP && ./crun --version
+
 FROM alpine:3.25 AS rootfs
-RUN apk add --no-cache docker-engine containerd runc nftables iptables e2fsprogs ca-certificates \
+RUN apk add --no-cache docker-engine containerd nftables iptables e2fsprogs ca-certificates \
       qemu-x86_64 util-linux-misc git openssh-client-default
 # Mount points must exist: the image is read-only.
 RUN mkdir -p /Users /Volumes /private /data /lower && rm -rf /var/cache/apk/* /lib/apk/db/lock
@@ -63,14 +77,20 @@ RUN sed -i 's/^disabled_plugins = .*/disabled_plugins = [ \
       "io.containerd.snapshotter.v1.zfs", "io.containerd.snapshotter.v1.blockfile", \
       "io.containerd.snapshotter.v1.erofs" ]/' /etc/containerd/config.toml \
  && grep -q '^disabled_plugins = .*erofs' /etc/containerd/config.toml
+# The translator of a setuid program runs as root, so it must not take orders from whoever starts the program.
+# QEMU takes them from variables like QEMU_LOG_FILENAME. No variable can have a = in its name.
+RUN sed -i 's/QEMU_/QEMU=/g' /usr/bin/qemu-x86_64 && ! grep -q QEMU_ /usr/bin/qemu-x86_64
 COPY --from=kernel /mods/lib/modules /lib/modules
+# Under runc's name, because Docker's builder knows no other.
+COPY --from=crun /src/crun /usr/bin/runc
+COPY --from=crun /src/COPYING /src/COPYING.libcrun /usr/share/licenses/crun/
 COPY --from=fex /build/Bin/FEX /usr/bin/
 COPY --from=fex /src/LICENSE /usr/share/licenses/FEX
 
 FROM alpine:3.25 AS pack
 RUN apk add --no-cache erofs-utils
 COPY --from=rootfs / /rootfs
-RUN mkfs.erofs --quiet -zlz4 -C65536 -T0 --all-root /rootfs.erofs /rootfs
+RUN mkfs.erofs --quiet -zlz4 -C16384 -T0 --all-root /rootfs.erofs /rootfs
 
 FROM scratch
 COPY --from=kernel /Image /kernel.config /

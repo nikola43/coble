@@ -9,7 +9,7 @@ import { button, copyable, dialog, el, empty } from "../ui.js";
 import { link, openPort } from "./containers.js";
 
 const NAME = "coble-kubernetes", LABEL = "dev.coble.kubernetes", IMAGE = "rancher/k3s:v1.37.4-k3s1";
-const RECIPE = "2"; // counts up with every change of `recipe` below: a cluster gets it when it is turned on the next time
+const RECIPE = "3"; // counts up with every change of `recipe` below: a cluster gets it when it is turned on the next time
 // Every pod has a container of this image. Docker looks its name up twice a second for each of them, because the kubelet
 // asks for all containers. That takes longer the more platforms the name stands for, so here it is the one for this Mac.
 const PAUSE = { repo: "rancher/mirrored-pause", tag: "3.10.2" };
@@ -28,21 +28,27 @@ const list = async (id, kind) => JSON.parse(await kubectl(id, "get", kind, "-A",
 // Every folder that the image declares as a volume has to be here. One that is missing becomes an
 // unnamed volume, which pods do not see and which stays behind when the cluster is deleted.
 const Binds = [
-  "/run/docker.sock:/var/run/docker.sock", "/var/lib/docker:/var/lib/docker", "/var/lib/kubelet:/var/lib/kubelet:rshared",
+  "/var/lib/docker:/var/lib/docker", "/var/lib/kubelet:/var/lib/kubelet:rshared",
   ...["/var/lib/rancher/k3s", "/var/lib/cni", "/var/log"].map((d) => `${d}:${d}`),
   "/usr/libexec/coble/init:/bin/socat:ro", // for `kubectl port-forward`, see crates/agent/src/main.rs
 ];
+
+const KUBELET_SOCKET = "/run/kubelet-docker.sock";
 
 const recipe = (address) => ({
   Image: IMAGE, Labels: { [LABEL]: RECIPE },
   Cmd: ["server", "--docker", "--node-name", "coble", "--tls-san", address, "--disable", "traefik,metrics-server,gateway-api-crd",
     "--kubelet-arg=serialize-image-pulls=false",
+    // On a full disk the kubelet would delete all images that no pod uses. Here those are Docker's.
+    "--kubelet-arg=image-gc-high-threshold=100",
     // What only costs time and memory in a cluster of one node: a cache in front of a database in the same process,
     // a tunnel to the kubelet next door, and a second way to install charts, next to `helm`.
     "--kube-apiserver-arg=watch-cache=false", "--egress-selector-mode=disabled", "--disable-helm-controller"],
   HostConfig: {
     Privileged: true, NetworkMode: "host", PidMode: "host", CgroupnsMode: "host", Tmpfs: { "/run/k3s": "" },
     RestartPolicy: { Name: "unless-stopped" }, Binds,
+    // Docker, with a memory for what the kubelet asks all the time: crates/agent/src/kubelet.rs
+    Mounts: [{ Type: "bind", Source: KUBELET_SOCKET, Target: "/var/run/docker.sock" }],
   },
 });
 
@@ -101,7 +107,9 @@ const turnOn = (page) => dialog({
     });
     if (fresh) {
       if (cluster) await act("DELETE", `/containers/${cluster.Id}?v=1`);
-      cluster = await act("POST", `/containers/create?name=${NAME}`, recipe(info.address));
+      cluster = await act("POST", `/containers/create?name=${NAME}`, recipe(info.address)).catch((e) => {
+        throw e.message.includes(KUBELET_SOCKET) ? new Error("The engine is still running in an older version. Restart it and try again.") : e;
+      });
     }
     const id = cluster.Id;
     ui.progress("Starting the cluster…");

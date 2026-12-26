@@ -4,12 +4,15 @@
 // Portions Copyright 2017 The Chromium OS Authors. All rights reserved.
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
+// Changed for Coble: see patches/krun-devices.patch.
 
 use std::cmp;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::mem::size_of;
 use std::num::NonZeroUsize;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 #[cfg(target_os = "linux")]
 use std::os::linux::fs::MetadataExt;
 #[cfg(target_os = "macos")]
@@ -79,10 +82,49 @@ impl CacheType {
     }
 }
 
+/// The file of a raw image, opened once more for what needs neither the format nor its locks:
+/// writes that bypass the host's page cache, and syncs that let reads and writes go on.
+pub(crate) struct RawFile {
+    file: File,
+    sync_mode: SyncMode,
+}
+
+impl RawFile {
+    #[cfg(target_os = "macos")]
+    fn open(path: &Path, sync_mode: SyncMode) -> io::Result<Self> {
+        let file = OpenOptions::new().write(true).open(path)?;
+        // SAFETY: the descriptor is open, and the argument is a plain number.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self { file, sync_mode })
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        if self.sync_mode != SyncMode::Relaxed {
+            return self.file.sync_all();
+        }
+        #[cfg(unix)]
+        loop {
+            // SAFETY: the descriptor is open.
+            if unsafe { libc::fsync(self.file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+        #[cfg(not(unix))]
+        self.file.sync_all()
+    }
+}
+
 /// Helper object for setting up all `Block` fields derived from its backing file.
 pub(crate) struct DiskProperties {
     cache_type: CacheType,
     pub(crate) file: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+    raw: Option<Arc<RawFile>>,
     nsectors: u64,
     image_id: Vec<u8>,
 }
@@ -90,6 +132,7 @@ pub(crate) struct DiskProperties {
 impl DiskProperties {
     pub fn new(
         disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+        raw: Option<Arc<RawFile>>,
         disk_image_id: Vec<u8>,
         cache_type: CacheType,
     ) -> io::Result<Self> {
@@ -109,7 +152,23 @@ impl DiskProperties {
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id: disk_image_id,
             file: disk_image,
+            raw,
         })
+    }
+
+    /// Takes writes past the host's page cache.
+    pub(crate) fn direct(&self) -> Option<&File> {
+        self.raw.as_ref().map(|raw| &raw.file)
+    }
+
+    /// Makes permanent what has been written.
+    pub(crate) fn sync(&self) -> io::Result<()> {
+        if let Some(raw) = &self.raw {
+            return raw.sync();
+        }
+        let file = self.file.write().unwrap();
+        file.flush()?;
+        file.sync()
     }
 
     pub fn nsectors(&self) -> u64 {
@@ -186,13 +245,8 @@ impl Drop for DiskProperties {
     fn drop(&mut self) {
         match self.cache_type {
             CacheType::Writeback => {
-                // flush() first to force any cached data out.
-                if self.file.write().unwrap().flush().is_err() {
-                    error!("Failed to flush block data on drop.");
-                }
-                // Sync data out to physical media on host.
-                if self.file.write().unwrap().sync().is_err() {
-                    error!("Failed to sync block data on drop.")
+                if let Err(e) = self.sync() {
+                    error!("Failed to sync block data on drop: {e}");
                 }
             }
             CacheType::Unsafe => {
@@ -248,6 +302,7 @@ pub struct Block {
     disk: Option<DiskProperties>,
     cache_type: CacheType,
     disk_image: Arc<RwLock<FormatAccess<Box<dyn DynStorage>>>>,
+    raw: Option<Arc<RawFile>>,
     disk_image_id: Vec<u8>,
     worker_thread: Option<JoinHandle<()>>,
     worker_stopfd: EventFd,
@@ -291,6 +346,16 @@ impl Block {
 
         let disk_image_id = DiskProperties::build_disk_image_id(&disk_image, &id);
 
+        #[cfg(target_os = "macos")]
+        let raw = (disk_image_format == DiskFormat::Raw
+            && !is_disk_read_only
+            && !direct_io
+            && disk_image.metadata()?.is_file())
+        .then(|| RawFile::open(&disk_image_path, sync_mode).map(Arc::new))
+        .transpose()?;
+        #[cfg(not(target_os = "macos"))]
+        let raw = None;
+
         let file_opts = StorageOpenOptions::new()
             .write(!is_disk_read_only)
             .filename(disk_image_path)
@@ -327,8 +392,12 @@ impl Block {
 
         let disk_image = Arc::new(RwLock::new(disk_image));
 
-        let disk_properties =
-            DiskProperties::new(disk_image.clone(), disk_image_id.clone(), cache_type)?;
+        let disk_properties = DiskProperties::new(
+            disk_image.clone(),
+            raw.clone(),
+            disk_image_id.clone(),
+            cache_type,
+        )?;
 
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
             | (1u64 << VIRTIO_BLK_F_SEG_MAX)
@@ -365,6 +434,7 @@ impl Block {
             disk: Some(disk_properties),
             cache_type,
             disk_image,
+            raw,
             disk_image_id,
             avail_features,
             acked_features: 0u64,
@@ -374,6 +444,11 @@ impl Block {
             parallel_reads,
             read_pool_size,
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_disk(&mut self) -> DiskProperties {
+        self.disk.take().unwrap()
     }
 
     /// Provides the ID of this block device.
@@ -462,6 +537,7 @@ impl VirtioDevice for Block {
             Some(d) => d,
             None => DiskProperties::new(
                 Arc::clone(&self.disk_image),
+                self.raw.clone(),
                 self.disk_image_id.clone(),
                 self.cache_type,
             )
