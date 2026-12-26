@@ -23,67 +23,103 @@ container has stopped, it powers off again and uses no memory and no processor a
 
 - **One process.** The virtual machine, its network, the files of your Mac and the Docker socket are one
   Rust program. No helper tools, no admin password, no kernel extension, no account.
-- **Your files at full speed.** Folders of the Mac are read and written faster than in OrbStack, and hot
-  reload gets its events.
+- **Your files at full speed.** Reading, unpacking and copying in a folder of the Mac is faster than in
+  OrbStack, and hot reload gets its events.
 - **Names instead of ports.** `web.shop.coble.local` is the service `web` of the project `shop`, also
   when it publishes nothing.
 - **Kubernetes** with one switch. It uses the images that you have just built.
 - **Linux machines.** Debian, Ubuntu, Fedora and six more, each with its own init and your folders.
-- **Images for amd64** run, too, faster than in OrbStack.
+- **Images for amd64** run, too, most of them faster than in OrbStack.
 
 ## Compared with OrbStack
-
-> **OrbStack 2.3.0 came out on 24 December and is much faster at starting containers than 2.2.5**, which the
-> numbers below are about. With 2.3.0, `docker run` takes about 0.14 s in both, and OrbStack is ahead at
-> `docker exec` and at deleting files on the Mac. A complete new comparison is on its way.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
   <img src="docs/images/benchmark-light.svg" alt="Bar chart: time and memory of Coble in percent of OrbStack's. The same numbers are in the table below">
 </picture>
 
-Coble against OrbStack 2.2.5, taking turns on the same Mac (M1 Pro, 16 GB, macOS 27.0.1, 23 December
+Coble against OrbStack 2.3.0, taking turns on the same Mac (M1 Pro, 16 GB, macOS 27.0.1, 26 December
 2026), both with 10 processors and a ceiling of 8 GB. Medians; the last column says who is faster or
-needs less.
+needs less. OrbStack had its Kubernetes on, because that is how it is used here.
 
 <details>
 <summary><b>All the numbers</b></summary>
 
 | | Coble | OrbStack | |
 |---|---:|---:|---|
-| `docker run --rm alpine true`, ms | 137 | 307 | **2.2×** |
-| `docker exec`, ms | 42 | 59 | **1.4×** |
-| `compose up --wait`: web, cache, database, ms | 2,351 | 3,729 | **1.6×** |
-| Memory with Kubernetes and one nginx, after 2 minutes, MB | 1,301 | 3,591 | **2.8×** |
-| Processor use while they wait, % | 25.9 | 19.9 | OrbStack 1.3× |
-| Mac folder: unpack 20,000 files, ms | 2,420 | 3,320 | **1.4×** |
-| Mac folder: read them, ms | 1,070 | 1,770 | **1.7×** |
-| Mac folder: delete 40,000 files, ms | 2,670 | 3,190 | **1.2×** |
-| Volume: unpack 20,000 files, ms | 260 | 430 | **1.7×** |
-| PostgreSQL, 1 client, queries/s | 48,251 | 55,495 | OrbStack 1.2× |
-| PostgreSQL, 16 clients, queries/s | 215,967 | 176,279 | **1.2×** |
-| PostgreSQL, 64 clients, queries/s | 232,424 | 225,193 | same |
-| Redis, 1 client, requests/s | 147,541 | 168,539 | OrbStack 1.1× |
-| Redis, 50 clients, requests/s | 341,981 | 267,775 | **1.3×** |
-| Start Node for amd64, ms | 477 | 855 | **1.8×** |
-| Python loop, amd64, ms | 1,194 | 1,537 | **1.3×** |
+| run --rm alpine true, ms | 135 | 143 | **1.1×** |
+| the same with a published port, ms | 138 | 161 | **1.2×** |
+| exec true, ms | 41 | 29 | OrbStack 1.4× |
+| rm -f a running container, ms | 71 | 69 | same |
+| compose up --wait: web, cache, database, ms | 2,353 | 3,573 | **1.5×** |
+| compose down -v, ms | 245 | 383 | **1.6×** |
+| article: extract_20k, ms | 2,520 | 2,930 | **1.2×** |
+| article: find_20k, ms | 60 | 50 | OrbStack 1.2× |
+| article: delete_20k, ms | 1,400 | 1,150 | OrbStack 1.2× |
+| article: write_1g, ms | 660 | 660 | same |
+| article: inside_extract_20k, ms | 380 | 500 | **1.3×** |
+| article: inside_write_1g, ms | 1,490 | 770 | OrbStack 1.9× |
+| article: PostgreSQL until healthy, ms | 1,382 | 2,344 | **1.7×** |
+| Python loop, arm64, ms | 691 | 662 | same |
+| Python loop, amd64, ms | 1,226 | 1,586 | **1.3×** |
+| a folder of the Mac: extract_20k, ms | 2,640 | 2,960 | **1.1×** |
+| a folder of the Mac: stat_20k, ms | 60 | 50 | same |
+| a folder of the Mac: stat_20k_again, ms | 60 | 20 | OrbStack 3.0× |
+| a folder of the Mac: read_20k, ms | 1,150 | 1,660 | **1.4×** |
+| a folder of the Mac: copy_20k, ms | 2,190 | 3,170 | **1.4×** |
+| a folder of the Mac: delete_40k, ms | 2,700 | 2,720 | same |
+| a folder of the Mac: write_1g, ms | 680 | 750 | **1.1×** |
+| a folder of the Mac: read_1g_cached, ms | 240 | 470 | **2.0×** |
+| a volume: extract_20k, ms | 260 | 390 | **1.5×** |
+| a volume: stat_20k, ms | 10 | 10 | same |
+| a volume: stat_20k_again, ms | 10 | 10 | same |
+| a volume: read_20k, ms | 880 | 880 | same |
+| a volume: copy_20k, ms | 170 | 360 | **2.1×** |
+| a volume: delete_40k, ms | 130 | 430 | **3.3×** |
+| a volume: write_1g, ms | 800 | 610 | OrbStack 1.3× |
+| a volume: read_1g_cached, ms | 150 | 160 | **1.1×** |
+| start Node for amd64, ms | 493 | 694 | **1.4×** |
+| 200 tiny programs for amd64, ms | 1,073 | 829 | OrbStack 1.3× |
+| PostgreSQL, clients: 1, queries/s | 42,846 | 50,686 | OrbStack 1.2× |
+| PostgreSQL, clients: 16, queries/s | 192,260 | 175,025 | **1.1×** |
+| PostgreSQL, clients: 64, queries/s | 185,831 | 159,267 | **1.2×** |
+| Redis, clients: 1, requests/s | 141,956 | 160,714 | OrbStack 1.1× |
+| Redis, clients: 50, requests/s | 273,843 | 250,000 | **1.1×** |
+| download from a container, GB/s | 3.56 | 3.81 | OrbStack 1.1× |
+| a small HTTP request, ms | 0.18 | 0.15 | OrbStack 1.2× |
 
 </details>
 
-**Where OrbStack is ahead:** a database with a single client gets about 15 % more answers per second,
-and with Kubernetes on, OrbStack uses less of the processor at rest.
+**Where OrbStack is ahead:** `docker exec`, writing large files, listing a folder of the Mac a second time,
+databases with a single client, and by a little at downloads, small web requests and many tiny programs for amd64.
+OrbStack 2.3.0 is a big step: with 2.2.5, three days earlier, `docker run` took 0.31 s on this Mac.
 
-**Memory and processor at rest** are compared with Kubernetes on in both, because this OrbStack runs that
-way. Without it, Coble needs 290 MB and 1 % with one nginx when freshly started, about 560 MB after hours of
-heavy work, and nothing at all a minute after the last container has stopped.
 
-**Start:** from powered off, Coble answers after 0.5 s, and the first container is done after 0.65 s.
-This OrbStack had containers running and was not stopped for the test;
-[ComputingForGeeks](https://computingforgeeks.com/docker-desktop-vs-orbstack-vs-colima/) measured
-1.7 and 3.0 s for it on an M4.
+## And the others
 
-`bench/compare.py` repeats all of this on your Mac. Every value and the method are in
+[ComputingForGeeks](https://computingforgeeks.com/docker-desktop-vs-orbstack-vs-colima/) compared four engines
+on an M4 with 24 GB. These are the same tests in the same form. Mind the **two different Macs**: the left half
+was measured on this M1 Pro, the right half is the article's.
+
+| | **Coble** | OrbStack 2.3.0 | Docker Desktop | OrbStack 2.2.5 | Colima | Apple `container` |
+|---|---:|---:|---:|---:|---:|---:|
+| | M1 Pro | M1 Pro | M4 | M4 | M4 | M4 |
+| Powered off until Docker answers | **0.5 s** | – | 2.4 s | 1.7 s | 9.0 s | 0.4 s |
+| Powered off until a first container is done | **0.65 s** | – | 2.8 s | 3.0 s | 9.3 s | 1.7 s |
+| `docker run --rm alpine true` | **0.13 s** | 0.14 s | 0.36 s | 1.22 s | 0.29 s | 1.28 s |
+| Memory with one nginx after 2 minutes | **0.3 GB** | – | 2.9 GB | 1.0 GB | 2.2 GB | 0.3 GB |
+| Compose: web, cache, database, until healthy | **2.4 s** | 3.6 s | 3.6 s | 12.9 to 19.4 s | 2.6 s | – |
+| New PostgreSQL until healthy | **1.4 s** | 2.3 s | 1.8 s | 10.8 s | – | – |
+| Unpack 20,000 files into a Mac folder | **2.5 s** | 2.9 s | 9.0 s | 3.4 s | 7.8 s | 7.5 s |
+| `find` over them | 0.06 s | 0.05 s | 0.75 s | **0.04 s** | 0.10 s | 0.10 s |
+| Delete them | 1.4 s | 1.2 s | 1.8 s | **0.9 s** | 1.4 s | 1.5 s |
+| amd64 against arm64, the same Python loop | **1.8×** as long | 2.4× | 2.3× | 2.2× | 2.1× to 11.6× | 2.2× |
+
+This OrbStack was in use and not stopped, so there is no start time and no memory without Kubernetes for it.
+
+`bench/compare.py` repeats all of this on your Mac. The method and more about the results are in
 [docs/PLAN.md](docs/PLAN.md#6-results).
+
 
 ## The app
 

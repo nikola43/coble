@@ -9,18 +9,20 @@ here = pathlib.Path(__file__).parent
 data = json.loads((here / "results.json").read_text())
 KUBE = "Kubernetes on in both: "
 CHART = [  # label, key, unit
-    ("Run a container", "run --rm alpine true, ms", "ms"),
-    ("Remove a running container", "rm -f a running container, ms", "ms"),
     ("Compose: web, cache and database", "compose up --wait: web, cache, database, ms", "ms"),
+    ("New PostgreSQL until healthy", "article: PostgreSQL until healthy, ms", "ms"),
+    ("Run a container", "run --rm alpine true, ms", "ms"),
+    ("Command in a running container", "exec true, ms", "ms"),
     ("Memory at rest, with Kubernetes", KUBE + "memory with one nginx after 120 s, MB", "MB"),
     ("Unpack 20,000 files on the Mac", "a folder of the Mac: extract_20k, ms", "ms"),
     ("Read 20,000 files on the Mac", "a folder of the Mac: read_20k, ms", "ms"),
+    ("Delete 40,000 files in a volume", "a volume: delete_40k, ms", "ms"),
     ("Write 1 GB to a volume", "a volume: write_1g, ms", "ms"),
     ("Start Node made for amd64", "start Node for amd64, ms", "ms"),
     ("PostgreSQL, 16 clients", "PostgreSQL, clients: 16, queries/s", "queries/s"),
     ("PostgreSQL, 1 client", "PostgreSQL, clients: 1, queries/s", "queries/s"),
-    ("Processor at rest, with Kubernetes", KUBE + "CPU over the last minute of it, %", "%"),
 ]
+CHART = [row for row in CHART if row[1] in data]
 THEMES = {
     "light": dict(ink="#1f2328", dim="#59636e", line="#d1d9e0", bar="#0a7a81"),
     "dark": dict(ink="#f0f6fc", dim="#9198a1", line="#3d444d", bar="#3bcfc5"),
