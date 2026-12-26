@@ -8,8 +8,6 @@ const list = ({ cli, engineHome }) => [
     ["See what it is doing", "State and memory. Looking never wakes the engine.", "coble status"],
     ["Start and stop", "It also starts by itself with the first docker command.", "coble up", "coble down"],
     ["Look inside", "A shell in the small Linux system that runs the containers.", "coble shell"],
-    ["Settings", "For example { \"memory_mib\": 4096, \"cpus\": 4 }. Read when the engine starts.", `cd ${quote(engineHome)}; [ -e config.json ] || echo "{}" > config.json; open -e config.json`],
-    ["Docker’s own settings", "For example { \"registry-mirrors\": [\"https://mirror.example\"] }. Read when the engine starts.", `cd ${quote(engineHome)}; [ -s daemon.json ] || echo "{}" > daemon.json; open -e daemon.json`],
   ]],
   ["Containers", "box", [
     ["Run a web server", "Then open localhost:8080.", "docker run -d --name web -p 8080:80 nginx"],
@@ -33,7 +31,7 @@ const list = ({ cli, engineHome }) => [
 ];
 
 const keys = [
-  ["⌘ 1 – 0", "Go to a page"], ["⌘ N", "New container"], ["⌘ F", "Search in the list"], ["⌘ R", "Refresh"], ["⌃ ⌘ S", "Show or hide the sidebar"],
+  ["⌘ K", "Find anything and do something with it"], ["⌘ 1 – 0", "Go to a page"], ["⌘ N", "New container"], ["⌘ F", "Search in the list"], ["⌘ ,", "Settings"], ["⌘ R", "Refresh"], ["⌃ ⌘ S", "Show or hide the sidebar"],
   ["↑ ↓", "Move in a list"], ["→ ←", "Open or close a project, reach the buttons of a row"], ["⌫", "Delete what is selected, after asking"], ["⌘ W", "Close the window. Containers go on, Coble stays in the menu bar"],
 ];
 
@@ -43,7 +41,7 @@ export const commands = {
     const { sub } = wide(this.title, main, el("div.sheet", {},
       list(app.info).map(([title, picture, items]) => el("section", {},
         el("h2", {}, icon(picture), title),
-        items.map(([name, text, ...lines]) => el("div.command", {}, el("h3", {}, name), el("p", {}, text), lines.map((l) => copyable(l)))))),
+        el("div.cards", {}, items.map(([name, text, ...lines]) => el("div.card.command", {}, el("h3", {}, name), el("p", {}, text), lines.map((l) => copyable(l))))))),
       el("section", {}, el("h2", {}, icon("info"), "Shortcuts in this window"),
         el("dl.keys", {}, keys.map(([k, text]) => el("div", {}, el("dt", {}, k), el("dd", {}, text)))))));
     sub.textContent = "For the terminal";

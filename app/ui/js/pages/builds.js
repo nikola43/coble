@@ -1,5 +1,5 @@
 import { invoke } from "../api.js";
-import { card, head, LogView } from "../tabs.js";
+import { card, LogView } from "../tabs.js";
 import { ago, duration, plural } from "../text.js";
 import { button, copy, copyable, el, empty, failure, spinner } from "../ui.js";
 
@@ -18,7 +18,8 @@ function row(b) {
   const good = b.status === "Completed", going = b.status === "Running";
   return {
     key: key(b), name: title(b), detail: `${took(b)} · ${ago(b.created_at)}`,
-    icon: going ? "loader-circle" : good ? "circle-check" : "circle-x", tone: going ? "warn" : good ? "good" : "bad", data: b,
+    sign: { icon: going ? "loader-circle" : good ? "circle-check" : "circle-x" }, tone: going ? "warn" : good ? "good" : "bad", data: b,
+    state: going ? "Still running" : `${good ? "Finished" : "Failed"} after ${took(b)}, ${ago(b.created_at)}`,
   };
 }
 
@@ -45,9 +46,8 @@ export const builds = {
       body.append(el("div.empty.late", {}, spinner("Loading")));
       invoke("builds", { id: r.key }).then(({ detail: d, log }) => {
         if (closed) return;
-        const failed = r.tone === "bad", folder = r.data.source?.LocalPath ?? d.Context;
+        const folder = r.data.source?.LocalPath ?? d.Context;
         body.replaceChildren(el("div.info.above", {},
-          head({ picture: r.icon, tone: r.tone, name: r.name, state: failed ? "Failed" : r.tone === "warn" ? "Still running" : "Finished" }),
           card(null, [
             ["Problem", d.Error?.Message],
             ["Took", took(r.data)],

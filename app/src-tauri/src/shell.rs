@@ -71,8 +71,8 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
     let effects: WindowEffectsConfig = EffectsBuilder::new().effect(Effect::Sidebar).build();
     let window = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Coble")
-        .inner_size(1120.0, 720.0)
-        .min_inner_size(860.0, 480.0)
+        .inner_size(1240.0, 800.0)
+        .min_inner_size(900.0, 520.0)
         .title_bar_style(TitleBarStyle::Overlay)
         .hidden_title(true)
         .traffic_light_position(LogicalPosition::new(20.0, 27.0))
@@ -164,6 +164,8 @@ pub fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let coble = SubmenuBuilder::new(app, "Coble")
         .about(Some(about))
         .separator()
+        .item(&item("page:settings", "Settings…", "Cmd+,")?)
+        .separator()
         .items(&[
             &item("engine:start", "Start Engine", "")?,
             &item("engine:stop", "Stop Engine…", "")?,
@@ -197,19 +199,22 @@ pub fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         .paste()
         .select_all()
         .separator()
-        .item(&item("find", "Find", "Cmd+F")?)
+        .items(&[
+            &item("find", "Find", "Cmd+F")?,
+            &item("search", "Search Everything", "Cmd+K")?,
+        ])
         .build()?;
     let mut view = SubmenuBuilder::new(app, "View");
     for (id, title, key) in [
-        ("containers", "Containers", "1"),
-        ("volumes", "Volumes", "2"),
-        ("images", "Images", "3"),
-        ("builds", "Builds", "4"),
-        ("networks", "Networks", "5"),
-        ("pods", "Pods", "6"),
-        ("services", "Services", "7"),
-        ("machines", "Machines", "8"),
-        ("activity", "Activity Monitor", "9"),
+        ("overview", "Overview", "1"),
+        ("containers", "Containers", "2"),
+        ("volumes", "Volumes", "3"),
+        ("images", "Images", "4"),
+        ("builds", "Builds", "5"),
+        ("networks", "Networks", "6"),
+        ("pods", "Pods", "7"),
+        ("services", "Services", "8"),
+        ("machines", "Machines", "9"),
         ("commands", "Commands", "0"),
         ("devices", "Devices", ""),
     ] {

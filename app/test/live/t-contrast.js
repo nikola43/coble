@@ -18,7 +18,7 @@ const look = (where) => {
   }
 };
 for (const p of [...document.querySelectorAll("[data-page]")].map((b) => b.dataset.page)) {
-  await nav(p); await wait(p === "activity" ? 2500 : 600); look(p); document.querySelector(".row")?.click(); await wait(400); look(p + ", selected");
+  await nav(p); await wait(p === "overview" ? 2500 : 600); look(p); document.querySelector(".row")?.click(); await wait(400); look(p + ", selected");
   for (const t of [...document.querySelectorAll("[role=tab]")].map((t) => t.textContent)) { if (t === "Terminal") continue; tab(t); await wait(400); look(`${p}, ${t}`); }
 }
 await nav("machines"); await until(() => row("harbour")); row("harbour").focus(); document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true })); await until(() => document.querySelector("dialog")); await wait(300); look("question"); document.querySelector("dialog").requestClose(); await wait(200);

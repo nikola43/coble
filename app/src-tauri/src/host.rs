@@ -1,7 +1,7 @@
-//! Things on the Mac itself: the buildx command, USB devices, opening links and folders.
+//! Things on the Mac itself: settings, the buildx command, USB devices, opening links and folders.
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -11,6 +11,12 @@ use tauri::State;
 use tokio::process::Command;
 
 use crate::engine::Engine;
+
+/// The engine's own code, so both always agree on names, defaults and what is allowed.
+#[allow(dead_code)]
+#[path = "../../../crates/coble/src/config.rs"]
+mod config;
+use config::{Config, sysctl};
 
 /// Apps started from Finder get a bare PATH, without Homebrew.
 pub fn path() -> String {
@@ -148,6 +154,64 @@ fn parse_ioreg(text: &str) -> Vec<Usb> {
     list
 }
 
+/// The settings as the engine would read them now, and how much this Mac has.
+#[tauri::command(async)]
+pub fn settings(engine: State<Engine>) -> Result<Value, String> {
+    let config = parse(&read(&engine.home.join("config.json"))?)?;
+    Ok(json!({
+        "config": config,
+        "cpus": sysctl::<u32>(c"hw.logicalcpu"),
+        "memory_mib": sysctl::<u64>(c"hw.memsize") >> 20,
+    }))
+}
+
+fn read(file: &Path) -> Result<String, String> {
+    match fs::read_to_string(file) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok("{}".into()),
+        text => text.map_err(|e| e.to_string()),
+    }
+}
+
+fn parse(text: &str) -> Result<Config, String> {
+    let config: Config =
+        serde_json::from_str(text).map_err(|e| format!("config.json cannot be read: {e}"))?;
+    config.check().map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+/// Writes only what was changed, so everything else in the file stays as the person wrote it. What
+/// the engine would refuse is not written.
+#[tauri::command(async)]
+pub fn change_settings(engine: State<Engine>, changes: Map<String, Value>) -> Result<(), String> {
+    let file = engine.home.join("config.json");
+    let new = merge(&read(&file)?, changes)?;
+    let part = file.with_extension("json.new");
+    fs::write(&part, new)
+        .and_then(|()| fs::rename(&part, &file))
+        .map_err(|e| e.to_string())
+}
+
+fn merge(text: &str, changes: Map<String, Value>) -> Result<String, String> {
+    let mut all: Map<String, Value> =
+        serde_json::from_str(text).map_err(|e| format!("config.json cannot be read: {e}"))?;
+    all.extend(changes);
+    let new = serde_json::to_string_pretty(&all).map_err(|e| e.to_string())? + "\n";
+    parse(&new).map(|_| new)
+}
+
+/// Opens one of the two files in the text editor, and makes it first if there is none.
+#[tauri::command(async)]
+pub fn open_settings(engine: State<Engine>, name: &str) -> Result<(), String> {
+    if !["config.json", "daemon.json"].contains(&name) {
+        return Err("There is no such file".into());
+    }
+    let file = engine.home.join(name);
+    if fs::metadata(&file).map_or(0, |m| m.len()) == 0 {
+        fs::write(&file, "{}\n").map_err(|e| e.to_string())?;
+    }
+    open(&["-e", &file.to_string_lossy()])
+}
+
 fn open(args: &[&str]) -> Result<(), String> {
     let mut cmd = std::process::Command::new("/usr/bin/open");
     let mut child = cmd.args(args).spawn().map_err(|e| e.to_string())?;
@@ -189,6 +253,30 @@ pub fn open_log(engine: &Engine) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Map, Value, json};
+
+    #[test]
+    fn settings_keep_the_rest_and_refuse_nonsense() {
+        let merge = |text: &str, changes: Value| {
+            let Value::Object(changes) = changes else {
+                unreachable!()
+            };
+            let new = super::merge(text, changes)?;
+            Ok::<Map<String, Value>, String>(serde_json::from_str(&new).unwrap())
+        };
+        let new = merge(
+            r#"{"shares": ["/Users"], "cpus": 2}"#,
+            json!({ "cpus": 4, "lan": true }),
+        );
+        assert_eq!(
+            Value::Object(new.unwrap()),
+            json!({ "shares": ["/Users"], "cpus": 4, "lan": true })
+        );
+        assert!(merge("{}", json!({ "cpus": 0 })).is_err());
+        assert!(merge("{}", json!({ "cpuz": 1 })).is_err());
+        assert!(merge("not json", json!({ "cpus": 1 })).is_err());
+    }
+
     #[test]
     fn reads_usb_devices_from_ioreg() {
         let text = r#"+-o YubiKey OTP+FIDO+CCID@01100000  <class IOUSBHostDevice, id 0x1000>

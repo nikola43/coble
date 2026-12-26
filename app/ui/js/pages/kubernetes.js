@@ -1,14 +1,18 @@
 // Kubernetes is k3s in one privileged container that uses the engine's own Docker. So an image
 // that was built here can be used in a pod right away, and pods are ordinary containers.
-import { act, exec, filters, get, invoke, pull, stream } from "../api.js";
+import { act, exec, filters, get, invoke, pull, query, stream } from "../api.js";
 import { byName } from "../list.js";
-import { card, fold, head, info, logs, stats } from "../tabs.js";
+import { card, fold, info, logs } from "../tabs.js";
 import { terminal } from "../terminal.js";
 import { ago, plural, quote } from "../text.js";
 import { button, copyable, dialog, el, empty } from "../ui.js";
 import { link, openPort } from "./containers.js";
 
 const NAME = "coble-kubernetes", LABEL = "dev.coble.kubernetes", IMAGE = "rancher/k3s:v1.37.4-k3s1";
+// Every pod has a container of this image. Docker looks its name up twice a second for each of them, because the kubelet
+// asks for all containers. That takes longer the more platforms the name stands for, so here it is the one for this Mac.
+const PAUSE = { repo: "rancher/mirrored-pause", tag: "3.10.2" };
+const PAUSE_ID = "sha256:a433214620b407678934ebd69690a9ed6066247231eacfba181fab20dbc3dbf1";
 
 const find = async () => (await get(`/containers/json${filters({ label: [LABEL] })}&all=1`))[0];
 
@@ -25,12 +29,16 @@ const list = async (id, kind) => JSON.parse(await kubectl(id, "get", kind, "-A",
 const Binds = [
   "/run/docker.sock:/var/run/docker.sock", "/var/lib/docker:/var/lib/docker", "/var/lib/kubelet:/var/lib/kubelet:rshared",
   ...["/var/lib/rancher/k3s", "/var/lib/cni", "/var/log"].map((d) => `${d}:${d}`),
+  "/usr/libexec/coble/init:/bin/socat:ro", // for `kubectl port-forward`, see crates/agent/src/main.rs
 ];
 
 const recipe = (address) => ({
   Image: IMAGE, Labels: { [LABEL]: "1" },
   Cmd: ["server", "--docker", "--node-name", "coble", "--tls-san", address, "--disable", "traefik,metrics-server,gateway-api-crd",
-    "--kubelet-arg=serialize-image-pulls=false"],
+    "--kubelet-arg=serialize-image-pulls=false",
+    // What only costs time and memory in a cluster of one node: a cache in front of a database in the same process,
+    // a tunnel to the kubelet next door, and a second way to install charts, next to `helm`.
+    "--kube-apiserver-arg=watch-cache=false", "--egress-selector-mode=disabled", "--disable-helm-controller"],
   HostConfig: {
     Privileged: true, NetworkMode: "host", PidMode: "host", CgroupnsMode: "host", Tmpfs: { "/run/k3s": "" },
     RestartPolicy: { Name: "unless-stopped" }, Binds,
@@ -78,7 +86,12 @@ const turnOn = (page) => dialog({
     const { info } = page.app;
     let id = (await act("GET", `/containers/json${filters({ label: [LABEL] })}&all=1`))[0]?.Id;
     if (!id) {
-      if (!await act("GET", `/images/${IMAGE}/json`).then(() => true, () => false)) await pull(IMAGE, ui);
+      const has = (name, id) => act("GET", `/images/${name}/json`).then((i) => !id || i.Id === id, () => false);
+      if (!await has(IMAGE)) await pull(IMAGE, ui);
+      if (!await has(`${PAUSE.repo}:${PAUSE.tag}`, PAUSE_ID)) {
+        await pull(`${PAUSE.repo}@${PAUSE_ID}`, ui);
+        await act("POST", `/images/${PAUSE_ID}/tag${query(PAUSE)}`);
+      }
       id = (await act("POST", `/containers/create?name=${NAME}`, recipe(info.address))).Id;
     }
     ui.progress("Starting the cluster…");
@@ -159,8 +172,12 @@ function base(kind) {
   };
 }
 
-const example = (page, text, command) => (page.off || page.app.state !== "running" ? null : el("div.example", {},
-  el("p", {}, text), copyable(command), el("p", {}, "kubectl finds the cluster after:"), copyable(`export KUBECONFIG=${quote(`${page.app.info.engineHome}/kubeconfig`)}`)));
+/** What to do with a cluster that has nothing in it but its own parts. */
+const example = (page, text, command) => {
+  const own = page.groups.some((g) => !g.title.startsWith("kube-") && g.rows.some((r) => r.key !== "default/kubernetes"));
+  return own || page.off || page.app.state !== "running" ? null : empty("boxes", "The cluster is ready", text, copyable(command),
+    el("p", {}, "kubectl finds it after:"), copyable(`export KUBECONFIG=${quote(`${page.app.info.engineHome}/kubeconfig`)}`));
+};
 
 /** Namespaces of the person first, the cluster's own last. */
 const spaces = (rows) => [...Map.groupBy(rows, (r) => r.data.metadata.namespace)]
@@ -176,7 +193,8 @@ function podRow(p) {
   const { name, namespace } = p.metadata;
   const parts = all.filter((c) => c.containerID).map((c) => ({ id: c.containerID.split("://")[1], name: c.name, running: !!c.state?.running }));
   return {
-    key: `${namespace}/${name}`, name, icon: "box", data: { ...p, state, parts },
+    key: `${namespace}/${name}`, name, sign: { flags: p.spec.containers.map((c) => c.image), dot: true }, data: { ...p, state, parts },
+    buttons: (page) => [{ label: "Delete…", icon: "trash-2", run: () => removePod(page, namespace, name) }],
     detail: [state, `${ready} of ${all.length || p.spec.containers.length} ready`, restarts && `restarted ${restarts}×`].filter(Boolean).join(" · "),
     tone: good ? "on" : over ? "" : /Pending|Creating|Initializing|Ending/.test(state) ? "warn" : state === "Running" ? "warn" : "bad",
     remove: (page) => removePod(page, namespace, name),
@@ -203,8 +221,7 @@ export const pods = {
   },
   subtitle: (groups, page) => (page.off ? "off" : `${groups.flatMap((g) => g.rows).filter((r) => r.data.state === "Running").length} running`),
   tabs: () => [
-    info(async ({ name, tone, detail, data: p }) => [
-      head({ picture: "box", tone, name, state: detail }),
+    info(async ({ data: p }) => [
       card(null, [
         ["Problem", p.status.message ?? p.status.containerStatuses?.map((c) => c.state?.waiting?.message).find(Boolean)],
         ["Namespace", p.metadata.namespace], ["Address", p.status.podIP && copyable(p.status.podIP)],
@@ -216,8 +233,7 @@ export const pods = {
       card("Conditions", (p.status.conditions ?? []).map((c) => [c.type.replace(/\B[A-Z]/g, (l) => ` ${l.toLowerCase()}`), c.status === "True" ? "yes" : c.message ?? "no"])),
       fold("Labels", Object.entries(p.metadata.labels ?? {})),
       fold("Annotations", Object.entries(p.metadata.annotations ?? {})),
-    ]),
-    stats(main),
+    ], main),
     logs((r) => r.data.parts.map((c) => (r.data.parts.length > 1 ? c : { id: c.id, running: c.running }))),
     terminal((r) => main(r) && { container: main(r) }),
   ],
@@ -231,7 +247,13 @@ export const pods = {
 function serviceRow(s) {
   const { name, namespace } = s.metadata, { type } = s.spec;
   const ports = (s.spec.ports ?? []).map((p) => `${p.port}${p.nodePort ? ` → ${p.nodePort}` : ""}`).join(", ");
-  return { key: `${namespace}/${name}`, name, icon: "waypoints", detail: [type, ports].filter(Boolean).join(" · "), tone: type === "ClusterIP" ? "" : "on", data: s };
+  // The node is the engine itself, so its address answers for node ports and load balancers.
+  const open = type === "ClusterIP" ? [] : (s.spec.ports ?? []).filter((p) => p.protocol === "TCP").map((p) => (type === "LoadBalancer" ? p.port : p.nodePort)).filter(Boolean);
+  return {
+    key: `${namespace}/${name}`, name, sign: { icon: "waypoints" }, detail: [type, ports].filter(Boolean).join(" · "), tone: type === "ClusterIP" ? "" : "on", data: { ...s, open },
+    state: { ClusterIP: "Only reachable inside the cluster", NodePort: "Reachable from this Mac", LoadBalancer: "Reachable from this Mac", ExternalName: `Another name for ${s.spec.externalName}` }[type],
+    buttons: () => [open.length && { label: `Open :${open[0]}`, icon: "arrow-up-right", kind: "primary", run: () => openPort(open[0], true) }],
+  };
 }
 
 export const services = {
@@ -242,19 +264,16 @@ export const services = {
     return id ? spaces((await list(id, "services")).map(serviceRow)) : [];
   },
   subtitle: (groups, page) => (page.off ? "off" : plural(groups.flatMap((g) => g.rows).length, "service")),
-  tabs: () => [info(async ({ name, tone, data: s }) => {
-    const { spec, metadata, status } = s;
-    // The node is the engine itself, so its address answers for node ports and load balancers.
-    const reach = (p) => (spec.type === "LoadBalancer" ? p.port : p.nodePort);
+  tabs: () => [info(async ({ data: { spec, metadata, status, open } }) => {
+    const reach = (p) => [p.port, p.nodePort].find((n) => open.includes(n));
     return [
-      head({ picture: "waypoints", tone, name, state: { ClusterIP: "Only reachable inside the cluster", NodePort: "Reachable from this Mac", LoadBalancer: "Reachable from this Mac", ExternalName: `Another name for ${spec.externalName}` }[spec.type] }),
       card(null, [
         ["Namespace", metadata.namespace], ["Type", spec.type], ["Address", spec.clusterIP && copyable(spec.clusterIP)],
         ["Outside", status?.loadBalancer?.ingress?.map((i) => copyable(i.ip ?? i.hostname))], ["Created", ago(metadata.creationTimestamp)],
       ]),
       card("Ports", (spec.ports ?? []).map((p) => [p.name ?? `${p.port}/${p.protocol.toLowerCase()}`, [
         `${p.port} → ${p.targetPort}`,
-        p.protocol === "TCP" && reach(p) && spec.type !== "ClusterIP" && link(`Open port ${reach(p)}`, () => openPort(reach(p), true)),
+        reach(p) && link(`Open port ${reach(p)}`, () => openPort(reach(p), true)),
       ].filter(Boolean)])),
       card("Sends to pods with", Object.entries(spec.selector ?? {})),
       fold("Labels", Object.entries(metadata.labels ?? {})),

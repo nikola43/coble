@@ -2,7 +2,33 @@
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
+import { flagOf } from "../ui/js/flag.js";
 import * as t from "../ui/js/text.js";
+
+test("states of containers", () => {
+  for (const [docker, words] of [
+    ["Up 2 hours", "Running for 2 hours"], ["Up Less than a second", "Running for less than a second"], ["Up About a minute (healthy)", "Running for about a minute, healthy"],
+    ["Up 3 seconds (health: starting)", "Running for 3 seconds, health check starting"], ["Up 5 minutes (Paused)", "Paused, started 5 minutes ago"],
+    ["Exited (0) 3 days ago", "Stopped 3 days ago"], ["Exited (137) About an hour ago", "Stopped about an hour ago with code 137"],
+    ["Restarting (1) 4 seconds ago", "Keeps stopping and is started again"], ["Created", "Never started"], ["Dead", "Dead"],
+  ]) assert.equal(t.state(docker), words);
+});
+
+test("search", () => {
+  const best = (typed, names) => names.map((n) => [t.match(typed, ...[n].flat()), n]).filter(([s]) => s).sort((a, b) => b[0] - a[0]).map(([, n]) => [n].flat()[0]);
+  assert.deepEqual(best("web", ["cobweb", "harbour-web-1", "web", "api"]), ["web", "harbour-web-1", "cobweb"]);
+  assert.deepEqual(best("API log", [["api", "Logs"], ["api", "Terminal"], ["catalogue", "api"]]), ["api", "catalogue"]);
+  assert.equal(t.match("", "anything"), 1);
+  assert.equal(t.match("nginx zoo", "api", "nginx:alpine"), 0);
+});
+
+test("flags", () => {
+  const same = (a, b) => assert.deepEqual(flagOf(a), flagOf(b));
+  same("nginx:alpine", "docker.io/library/nginx@sha256:00");
+  same("localhost:5000/team/app:1", "ghcr.io/team/app");
+  const known = "nginx postgres redis valkey/valkey node python alpine debian ubuntu fedora mysql mariadb mongo rabbitmq grafana/grafana traefik caddy httpd golang rust php".split(" ");
+  assert.equal(new Set(known.map((n) => JSON.stringify(flagOf(n)))).size, known.length);
+});
 
 test("ports", () => {
   assert.deepEqual(t.ports("8080:80, 127.0.0.1:53:53/udp\n443"), {

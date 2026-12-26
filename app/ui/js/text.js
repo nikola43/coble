@@ -27,6 +27,32 @@ export function ago(when, now = Date.now()) {
   }
 }
 
+/** Docker's "Up 2 hours (healthy)" and "Exited (137) 3 days ago" in plain words. */
+export function state(status) {
+  const soft = (s) => s.replace(/^(About|Less)/, (w) => w.toLowerCase());
+  const [, up, note] = /^Up (.+?)(?: \((.+)\))?$/.exec(status) ?? [];
+  if (up) return note === "Paused" ? `Paused, started ${soft(up)} ago` : `Running for ${soft(up)}${note ? `, ${note.replace("health: ", "health check ")}` : ""}`;
+  const [, code, when] = /^Exited \((\d+)\) (.+)$/.exec(status) ?? [];
+  if (when) return `Stopped ${soft(when)}${+code ? ` with code ${code}` : ""}`;
+  if (status.startsWith("Restarting")) return "Keeps stopping and is started again";
+  return status === "Created" ? "Never started" : status;
+}
+
+/**
+ * How well something answers what was typed, 0 for not at all. Every word has to be in it. The start
+ * of the name counts most, then the start of a word in the name, then any other place.
+ */
+export function match(typed, name, more = "") {
+  const inName = name.length, all = `${name} ${more}`.toLowerCase();
+  let score = 1;
+  for (const word of typed.toLowerCase().split(/\s+/).filter(Boolean)) {
+    const at = all.indexOf(word);
+    if (at < 0) return 0;
+    score += at === 0 ? 4 : at >= inName ? 1 : /[a-z0-9]/.test(all[at - 1]) ? 2 : 3;
+  }
+  return score;
+}
+
 export function duration(ms) {
   const s = ms / 1000;
   if (s < 10) return `${number(s, 1)}s`;
@@ -36,6 +62,8 @@ export function duration(ms) {
 }
 
 export const plural = (n, one, many = `${one}s`) => `${number(n, 0)} ${n === 1 ? one : many}`;
+
+export const both = (containers, machines) => [containers && plural(containers, "container"), machines && plural(machines, "machine")].filter(Boolean).join(" and ");
 
 /** "nginx" → ["nginx", "latest"], "host:5000/a/b:1" → ["host:5000/a/b", "1"], digests stay whole. */
 export function imageRef(text) {

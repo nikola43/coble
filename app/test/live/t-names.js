@@ -17,7 +17,7 @@ const check = (where) => {
   if (document.querySelectorAll("main h1").length !== 1) out.push(`${where}: h1: ${document.querySelectorAll("main h1").length}`);
 };
 for (const p of [...document.querySelectorAll("[data-page]")].map((b) => b.dataset.page)) {
-  await nav(p); await wait(p === "activity" ? 2500 : 700);
+  await nav(p); await wait(p === "overview" ? 2500 : 700);
   check(p);
   const first = document.querySelector(".row"); if (!first) continue;
   first.click(); await wait(400); check(`${p}, selected`);

@@ -1,17 +1,18 @@
 // The page most sections share: a list on the left, details with tabs on the right.
-import { el, empty, failure, icon, menu, round, say, spinner } from "./ui.js";
+import { button, el, empty, failure, icon, menu, round, say, sign, spinner } from "./ui.js";
 
 /** What each page showed last. Survives changing pages. */
 const memory = {};
 
 /**
  * A page is { id, title, icon, kinds, load(options), subtitle(groups), tabs(row), nothing, add,
- *             sorts, options, more }.
- * `load` resolves to groups { title, rows }; a row is { key, name, title, detail, icon, tone, badge,
- * data, children, actions(view), menu(view), remove(view) }.
+ *             sorts, options, more, head, hint }.
+ * `load` resolves to groups { title, rows }; a row is { key, name, title, detail, links, sign, tone,
+ * badge, state, data, children, actions(view), buttons(view), menu(view), remove(view) }.
+ * `detail` and `links` stand below the name in the list, `state` and `buttons` in the header.
  */
 export class ListPage {
-  #page; #app; #at; #groups = null; #problem = null; #busy = new Set(); #turn = 0; #drawn = ""; #shown = null; #closed = false;
+  #page; #app; #at; #groups = null; #problem = null; #busy = new Set(); #turn = 0; #drawn = ""; #top = ""; #shown = null; #closed = false; #last = null; #asked = false;
 
   constructor(page, main, app) {
     this.#page = page;
@@ -35,6 +36,7 @@ export class ListPage {
     });
     this.tree = el("div.rows", { role: "treegrid", "aria-label": page.title, onkeydown: (e) => this.#keys(e) });
     this.note = el("div.note", {});
+    this.top = el("header.top", { "data-tauri-drag-region": "deep" });
     this.tabs = el("div.tabs", { role: "tablist", "aria-label": "Details", onkeydown: (e) => this.#tabKeys(e) });
     this.body = el("div.body", { role: "tabpanel" });
     main.replaceChildren(
@@ -42,14 +44,10 @@ export class ListPage {
         el("header.bar", { "data-tauri-drag-region": "deep" },
           el("div.title", {}, el("h1", {}, page.title), this.count),
           this.pill,
-          round("Search", "search", () => this.find())),
+          round("Search", "search", () => this.find()),
+          page.add ? round(page.add.label, "plus", () => page.add.run(this)) : page.head?.(this)),
         this.search, this.tree, this.note),
-      el("section.detail", { "aria-label": "Details" },
-        el("header.bar", { "data-tauri-drag-region": "deep" },
-          page.add ? round(page.add.label, "plus", () => page.add.run(this)) : page.head?.(this) ?? el("span.round.blank"),
-          this.tabs,
-          el("span.round.blank")),
-        this.body));
+      el("section.detail", { "aria-label": "Details" }, this.top, this.tabs, this.body));
     this.#draw();
   }
 
@@ -104,8 +102,15 @@ export class ListPage {
   select(key, tab) {
     if (tab) this.#at.tab = tab;
     this.#at.key = key;
+    this.#asked = true;
     this.#draw();
     this.tree.querySelector("[aria-selected=true]")?.scrollIntoView({ block: "nearest" });
+  }
+
+  /** Does what a row has under this label, as a button or in its menu. */
+  choose(key, label) {
+    const row = this.#all().find((r) => r.key === key);
+    [...(row?.buttons?.(this) ?? []), ...(row?.menu?.(this) ?? [])].find((i) => i && i.label === label)?.run();
   }
 
   find() {
@@ -129,13 +134,24 @@ export class ListPage {
   #sorted(rows) {
     const { compare } = this.#page.sorts?.find((s) => s.id === this.#at.sort) ?? {};
     const query = this.#at.query.trim().toLowerCase();
-    const hit = (r) => `${r.name} ${r.detail ?? ""}`.toLowerCase().includes(query);
+    const hit = (r) => `${r.name} ${r.detail ?? ""} ${(r.links ?? []).map((l) => l.label).join(" ")}`.toLowerCase().includes(query);
     const list = rows.flatMap((r) => {
       if (!query || hit(r)) return [r];
       const children = r.children?.filter(hit);
       return children?.length ? [{ ...r, children }] : [];
     });
     return compare ? list.sort(compare) : list;
+  }
+
+  /** Something is always selected, so the details are never empty. What was deleted hands over to its neighbour. */
+  #settle(groups) {
+    const at = this.#at, last = this.#last, rows = this.#all(groups.flatMap((g) => g.rows)), i = rows.findIndex((r) => r.key === at.key);
+    if (i >= 0) this.#last = { key: at.key, i };
+    // What was asked for by its key may still have to appear.
+    else if (rows.length && (last?.key === at.key || !(this.#asked || this.#page.hint?.(this)))) {
+      at.key = rows[Math.min(last?.i ?? 0, rows.length - 1)].key;
+      this.#settle(groups);
+    }
   }
 
   #draw() {
@@ -149,6 +165,7 @@ export class ListPage {
     }
 
     const groups = this.groups.map((g) => ({ ...g, rows: this.#sorted(g.rows) })).filter((g) => g.rows.length);
+    if (!at.query) this.#settle(groups);
     // Most events change nothing that is visible. Then hover and focus stay undisturbed.
     const drawn = JSON.stringify([groups, at.key, [...at.closed], [...this.#busy]]);
     if (drawn !== this.#drawn) {
@@ -156,7 +173,7 @@ export class ListPage {
       const focus = this.tree.contains(document.activeElement) && document.activeElement;
       const kept = focus && [focus.closest(".row").dataset.key, focus.dataset.action];
       this.tree.replaceChildren(...groups.flatMap((g) => [
-        g.title && el("div.heading", { role: "presentation" }, el("h2", {}, g.title), g.note && el("span", {}, g.note)),
+        g.title && el("div.heading", { role: "presentation" }, el("h2", {}, g.title), el("span", {}, String(g.rows.length))),
         ...g.rows.flatMap((r) => this.#row(r, 1)),
       ].filter(Boolean)));
       const rows = this.#nodes();
@@ -174,7 +191,11 @@ export class ListPage {
     else if (!groups.length) {
       note = at.query ? empty("search", "Nothing found", `No match for “${at.query.trim()}”`) : page.nothing?.(this);
     }
-    this.note.replaceChildren(...(note ? [note] : []));
+    // Without anything to list there are no details either, and what there is to say gets all the room.
+    const alone = !!note && !at.query;
+    this.note.parentNode.parentNode?.classList.toggle("alone", alone);
+    if (this.note.dataset.of !== note?.textContent) this.note.replaceChildren(...(note ? [note] : []));
+    this.note.dataset.of = note?.textContent ?? "";
     this.note.hidden = !note;
     this.tree.hidden = !!note;
     this.#detail();
@@ -201,12 +222,14 @@ export class ListPage {
       },
     },
     el("span.twist", {}, row.children && icon("chevron-right")),
-    el(`span.picture${row.tone ? `.${row.tone}` : ""}`, {}, icon(row.icon)),
+    sign({ ...row.sign, tone: row.tone }),
     el("span.names", { role: "gridcell" },
       el("span.name", { title: row.name }, row.title ?? row.name),
-      row.detail && el("span.sub", { title: row.detail }, row.detail)),
+      (row.detail || row.links?.length) && el("span.sub", {},
+        row.detail && el("span", { title: row.detail }, row.detail),
+        row.links?.map((l) => el("button.port", { type: "button", title: l.why, "aria-label": l.why, onclick: l.run, tabIndex: -1 }, l.label)))),
     row.badge && el("span.badge", { role: "gridcell" }, row.badge),
-    el("span.actions", { role: "gridcell" },
+    el(`span.actions${busy ? ".busy" : ""}`, { role: "gridcell" },
       busy ? spinner() : (row.actions?.(this) ?? []).map((a) => round(a.label, a.icon, () => a.run(), {
         "data-action": a.icon, disabled: a.disabled, title: a.why ?? a.label, tabIndex: -1,
       })),
@@ -270,13 +293,32 @@ export class ListPage {
     ]);
   }
 
+  /** Name, state and buttons of what is selected. They stay while the tabs change. */
+  #head(row) {
+    const busy = row && this.#busy.has(row.key), buttons = row?.buttons?.(this).filter(Boolean) ?? [];
+    const top = JSON.stringify([row, busy, buttons]);
+    if (top === this.#top) return;
+    this.#top = top;
+    const at = this.top.contains(document.activeElement) && document.activeElement.textContent;
+    this.top.replaceChildren(...(row ? [
+      sign({ ...row.sign, tone: row.tone }, true),
+      el("div.names", {}, el("h2", { title: row.name }, row.title ?? row.name), el("p", {}, row.state ?? row.detail)),
+      el("div.buttons", {}, busy && spinner(),
+        buttons.map((b) => button(b.label, b.run, { icon: b.icon, kind: b.kind, disabled: busy || b.disabled, title: b.why ?? b.label })),
+        row.menu && round("More", "ellipsis", (e) => menu(e.currentTarget, row.menu(this)), { "aria-haspopup": "menu" })),
+    ] : []));
+    if (at !== false) [...this.top.querySelectorAll("button")].find((b) => b.textContent === at)?.focus();
+  }
+
   #detail() {
     const row = this.#all().find((r) => r.key === this.#at.key);
+    this.#head(row);
     const tabs = row ? this.#page.tabs(row) : [];
     const tab = tabs.find((t) => t.id === this.#at.tab) ?? tabs[0];
     const names = `${tabs.map((t) => t.id)}/${tab?.id}`;
     if (this.tabs.dataset.names !== names) { // or every event would take the focus away
       this.tabs.dataset.names = names;
+      this.tabs.hidden = tabs.length < 2;
       this.tabs.replaceChildren(...(tabs.length > 1 ? tabs : []).map((t) => el("button", {
         type: "button", role: "tab", "aria-selected": String(t === tab), tabIndex: t === tab ? 0 : -1,
         onclick: () => { this.#at.tab = t.id; this.#detail(); },
@@ -293,7 +335,7 @@ export class ListPage {
     if (row) this.#shown = { id, view: tab.show(this.body, row, this) };
     else {
       this.#shown = { id };
-      const none = this.#page.kinds && this.#app.state !== "running" ? null : this.#page.hint?.(this) ?? empty(null, null, "No Selection");
+      const none = this.#page.kinds && this.#app.state !== "running" ? null : this.#page.hint?.(this);
       if (none) this.body.append(none);
     }
   }
@@ -312,6 +354,7 @@ export class ListPage {
 /** For pages that fill the window. */
 export const wide = (title, main, ...children) => {
   const sub = el("p"), end = el("div.bar-end");
+  main.classList.remove("alone");
   main.replaceChildren(el("section.wide", { "aria-label": title },
     el("header.bar", { "data-tauri-drag-region": "deep" }, el("div.title", {}, el("h1", {}, title), sub), end),
     ...children));

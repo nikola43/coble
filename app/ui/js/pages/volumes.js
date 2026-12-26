@@ -1,10 +1,10 @@
 import { act, get } from "../api.js";
 import { files } from "../files.js";
 import { byName, removeUnused } from "../list.js";
-import { card, fold, head, info } from "../tabs.js";
+import { card, fold, info, things } from "../tabs.js";
 import { ago, bytes, plural } from "../text.js";
 import { button, copyable, dialog, empty } from "../ui.js";
-import { link, nameOf } from "./containers.js";
+import { cloth, nameOf, visit } from "./containers.js";
 
 const anonymous = (v) => "com.docker.volume.anonymous" in (v.Labels ?? {}) || /^[0-9a-f]{64}$/.test(v.Name);
 
@@ -12,7 +12,11 @@ function row(v, users) {
   const size = v.UsageData?.Size ?? -1, used = users.length > 0;
   const self = {
     key: v.Name, name: v.Name, title: anonymous(v) ? `Unnamed ${v.Name.slice(0, 12)}` : v.Name,
-    detail: size < 0 ? "" : bytes(size), icon: "hard-drive", tone: used ? "on" : "", data: { ...v, size, users },
+    detail: [size >= 0 && bytes(size), used && users.map(nameOf).join(", ")].filter(Boolean).join(" · "),
+    // A volume belongs to what writes it, so it has the same flag.
+    sign: used ? { flags: users.map(cloth) } : { icon: "hard-drive" }, tone: used ? "on" : "", data: { ...v, size, users },
+    state: [size >= 0 && bytes(size), used ? `used by ${plural(users.length, "container")}` : "not used by any container"].filter(Boolean).join(", "),
+    buttons: (page) => [{ label: "Delete…", icon: "trash-2", disabled: used, why: used ? "It is in use" : undefined, run: () => remove(v.Name, page) }],
     remove: (page) => !used && remove(v.Name, page),
     actions: (page) => [{
       label: `Delete ${v.Name}`, icon: "trash-2", disabled: used, run: () => remove(v.Name, page),
@@ -68,15 +72,14 @@ export const volumes = {
   },
   subtitle: (groups) => `${bytes(groups.flatMap((g) => g.rows).reduce((n, r) => n + Math.max(0, r.data.size), 0))} in total`,
   tabs: () => [
-    info(async ({ name, title, tone, data: v }, page) => [
-      head({ picture: "hard-drive", tone, name: title, state: tone ? "In use" : "Unused" }),
+    info(async ({ name, data: v }, page) => [
       card(null, [
         ["Name", copyable(name)],
         ["Size", v.size < 0 ? "unknown" : bytes(v.size)],
         ["Created", ago(v.CreatedAt)],
-        ["Used by", v.users.map((c) => link(nameOf(c), () => page.app.go("containers", c.Id)))],
         ["Driver", v.Driver && v.Driver !== "local" ? v.Driver : null],
       ]),
+      things("Used by", v.users.map((c) => visit(c, page))),
       fold("Labels", Object.entries(v.Labels ?? {})),
     ]),
     files((r) => ({ root: `/var/lib/docker/volumes/${r.name}/_data`, name: r.title })),

@@ -13,8 +13,8 @@ const load = () => library ??= Promise.all([
 
 const dark = matchMedia("(prefers-color-scheme: dark)");
 const theme = () => (dark.matches
-  ? { background: "#171b1d", foreground: "#e3e7e8", cursor: "#35c9c0", selectionBackground: "#35c9c055", black: "#2b3235", red: "#f2777a", green: "#8fce7e", yellow: "#e8c26a", blue: "#78aef2", magenta: "#cf9bea", cyan: "#4fd1c7", white: "#cdd4d6", brightBlack: "#758085", brightRed: "#ff9b9d", brightGreen: "#aee59f", brightYellow: "#f6d98b", brightBlue: "#9cc6ff", brightMagenta: "#e0b8f5", brightCyan: "#7fe3da", brightWhite: "#ffffff" }
-  : { background: "#ffffff", foreground: "#1d2426", cursor: "#0b7f86", selectionBackground: "#0b7f8640", black: "#1d2426", red: "#c0262d", green: "#2c7a1f", yellow: "#8a6100", blue: "#1f5fbf", magenta: "#8b3fae", cyan: "#0b7f86", white: "#6b7477", brightBlack: "#7a8386", brightRed: "#d9363e", brightGreen: "#378d29", brightYellow: "#9c6f00", brightBlue: "#2f73d8", brightMagenta: "#a04fc4", brightCyan: "#0e9299", brightWhite: "#3a4346" });
+  ? { background: "#10191c", foreground: "#e3ecec", cursor: "#3bcfc5", selectionBackground: "#3bcfc555", black: "#2b3235", red: "#f2777a", green: "#8fce7e", yellow: "#e8c26a", blue: "#78aef2", magenta: "#cf9bea", cyan: "#4fd1c7", white: "#cdd4d6", brightBlack: "#758085", brightRed: "#ff9b9d", brightGreen: "#aee59f", brightYellow: "#f6d98b", brightBlue: "#9cc6ff", brightMagenta: "#e0b8f5", brightCyan: "#7fe3da", brightWhite: "#ffffff" }
+  : { background: "#fdfefe", foreground: "#11272c", cursor: "#0a7a81", selectionBackground: "#0a7a8140", black: "#1d2426", red: "#c0262d", green: "#2c7a1f", yellow: "#8a6100", blue: "#1f5fbf", magenta: "#8b3fae", cyan: "#0b7f86", white: "#6b7477", brightBlack: "#7a8386", brightRed: "#d9363e", brightGreen: "#378d29", brightYellow: "#9c6f00", brightBlue: "#2f73d8", brightMagenta: "#a04fc4", brightCyan: "#0e9299", brightWhite: "#3a4346" });
 
 /**
  * Open shells by container. Changing tabs or pages only hides one, so what runs in it goes on. A

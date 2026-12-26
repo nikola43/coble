@@ -4,9 +4,9 @@
 import { act, exec, filters, get, pull, query, stream } from "../api.js";
 import { files } from "../files.js";
 import { byName } from "../list.js";
-import { card, head, info, logs, stats } from "../tabs.js";
+import { card, info, logs } from "../tabs.js";
 import { terminal } from "../terminal.js";
-import { ago, bytes, ports } from "../text.js";
+import { ago, bytes, ports, state } from "../text.js";
 import { button, copyable, dialog, el, empty } from "../ui.js";
 import { link, nameOf, openPort, place } from "./containers.js";
 
@@ -167,7 +167,11 @@ const post = (page, r, verb) => page.work(r.key, () => act("POST", `/containers/
 function row(c) {
   const on = c.State === "running", title = distros[c.Labels[LABEL]]?.[0] ?? c.Labels[LABEL];
   const self = {
-    key: c.Id, name: nameOf(c), detail: `${title} · ${on ? "running" : "stopped"}`, icon: "monitor", tone: on ? "on" : "", data: { ...c, title },
+    key: c.Id, name: nameOf(c), detail: on ? title : `${title} · stopped`, state: `${title}. ${state(c.Status)}`,
+    sign: { flags: [distros[c.Labels[LABEL]]?.[1] ?? c.Labels[LABEL]], dot: true }, tone: on ? "on" : "", data: { ...c, title },
+    buttons: (page) => (on
+      ? [{ label: "Restart", icon: "rotate-cw", run: () => post(page, self, "restart") }, { label: "Stop", icon: "square", run: () => post(page, self, "stop") }]
+      : [{ label: "Start", icon: "play", kind: "primary", run: () => post(page, self, "start") }]),
     remove: (page) => remove(page, self),
     actions: (page) => [
       on ? { label: `Stop ${nameOf(c)}`, icon: "square", run: () => post(page, self, "stop") } : { label: `Start ${nameOf(c)}`, icon: "play", run: () => post(page, self, "start") },
@@ -189,8 +193,8 @@ export const machines = {
   id: "machines", title: "Machines", icon: "monitor", kinds: ["container"],
   sorts: [{ id: "name", label: "Name", compare: byName }, { id: "new", label: "Newest first", compare: (a, b) => b.data.Created - a.data.Created }],
   add: { label: "New Machine", run: create },
-  load: async (_, page) => {
-    me = account(page.app.info).user;
+  load: async (_, { app }) => {
+    me = account(app.info).user;
     return [{ rows: (await get(`/containers/json${filters({ label: [LABEL] })}&all=1`)).map(row) }];
   },
   subtitle: ([{ rows }]) => `${rows.filter(live).length} running`,
@@ -198,22 +202,15 @@ export const machines = {
     info(async (r, page) => {
       const c = await get(`/containers/${r.key}/json?size=1`), on = live(r);
       return [
-        head({
-          picture: "monitor", tone: r.tone, name: r.name, state: on ? `Running, started ${ago(c.State.StartedAt)}` : `Stopped ${ago(c.State.FinishedAt)}`,
-          actions: on
-            ? [button("Stop", () => post(page, r, "stop"), { icon: "square" }), button("Clone", () => clone(page, r), { icon: "copy-plus" })]
-            : [button("Start", () => post(page, r, "start"), { icon: "play", kind: "primary" })],
-        }),
         card(null, [
           ["System", r.data.title], ["Your account", me], ["Created", ago(c.Created)], ["Own files", bytes(c.SizeRw ?? 0)],
           ["Address", Object.values(c.NetworkSettings.Networks ?? {}).map((n) => n.IPAddress).filter(Boolean).map((ip) => copyable(ip))],
           ["Mac folders", c.Mounts.filter((m) => m.Type === "bind" && m.Destination !== "/lib/modules").map((m) => m.Destination)],
         ]),
         card("Ports", Object.entries(c.HostConfig.PortBindings ?? {}).map(([inside, to]) => [inside, to.map((b) => (on && inside.endsWith("/tcp") ? link(`localhost:${b.HostPort}`, () => openPort(+b.HostPort)) : `localhost:${b.HostPort}`))])),
-        el("div.example", {}, el("p", {}, "From a terminal on this Mac:"), copyable(`docker exec -it ${r.name} su - ${me}`)),
+        el("section.card.command", {}, el("h3", {}, "From a terminal on this Mac"), copyable(`docker exec -it ${r.name} su - ${me}`)),
       ];
-    }),
-    stats(live),
+    }, live),
     logs((r) => [{ id: r.key, running: !!live(r) }]),
     terminal((r) => live(r) && { container: r.key, user: me }, (r, page) => post(page, r, "start")),
     files(place),

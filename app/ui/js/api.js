@@ -5,8 +5,15 @@ const { Channel } = window.__TAURI__.core;
 export const { invoke } = window.__TAURI__.core;
 export const listen = (name, fn) => window.__TAURI__.event.listen(name, (e) => fn(e.payload));
 
-/** Looks. Never wakes the engine and never keeps it awake. */
-export const get = (path) => invoke("docker", { method: "GET", path, wake: false });
+const asked = new Map();
+/** Looks. Never wakes the engine and never keeps it awake. Asking twice at the same moment asks once. */
+export function get(path) {
+  if (!asked.has(path)) {
+    asked.set(path, invoke("docker", { method: "GET", path, wake: false }));
+    setTimeout(() => asked.delete(path));
+  }
+  return asked.get(path);
+}
 /** Does something the person asked for, so it may start the engine. */
 export const act = (method, path, body) => invoke("docker", { method, path, body, wake: true });
 export const exec = (container, ...cmd) => invoke("exec", { container, cmd });

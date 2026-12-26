@@ -24,14 +24,14 @@ final engine (2026-12-23); what was done by hand was done on the engine of 11:49
 | Terminal: typing, one shell per container, ends with the window and with the app (both ways to quit) | `t-bulk.sh`, by hand |
 | Machines: Alpine and Debian 13 through the dialog, stop, start, restart, clone, delete; the others stay | by hand |
 | All nine distributions: the app's own setup commands, account, sudo, no failed service, names, stop | `t-distros.mjs` |
-| Kubernetes: on, off, pods, services, node port from the Mac, DNS, local images, kubeconfig | `t-k8s.sh` |
+| Kubernetes: on, off, pods, services, node port from the Mac, DNS, local images, kubeconfig, `kubectl port-forward` | `t-k8s.sh` |
 | Deleting the cluster: containers, files, mounts and unnamed volumes are gone, images and machines stay | `t-cluster.sh` |
 | Engine sleeps by itself with the window open on any page; looking never wakes it; a `docker` command does | `t-idle.sh`, `t-sleep.sh` |
 | Failed start says what failed; a second try works | by hand |
 | Empty engine: every page | by hand |
 | Devices with five USB devices | by hand |
 | Every control has a name for VoiceOver, keyboard only, text contrast of at least 4.5 in light and dark | `t-names.js`, `t-keys.js`, `t-contrast.js` |
-| Each page at 1100x700 dark and 860x480 light | screenshots |
+| Each page in light and dark, with and without content | screenshots |
 | "Start Engine" (menu entry) with the real `coble up`, app in Applications: login item, Docker context, containers, port, Mac folder, amd64, sleep and wake; other contexts unchanged | by hand |
 | Menu-bar menu: entries, open the right page, stop, restart, also without a window | entries from the log, actions called |
 
@@ -55,4 +55,5 @@ group `/init.scope`, so that k3s no longer moves the engine's own processes. A f
 
 ## Test scripts (`test/live/`)
 `setup.sh <folder>` makes the test engine (own home folder, subnet 192.168.218, launchd label `dev.coble.apptest`) with example containers. In that folder: `bash t-bulk.sh` and the other `t-*.sh` tests start the app by themselves, `bash app.sh run t-keys.js` runs a script in the page, `node t-distros.mjs fedora-44` tries a distribution, `bash engine.sh off` ends it. They run in the background and never take the focus.
+`demo.sh` fills the test engine with made-up projects and `shots.sh` takes the pictures of the README from it.
 `icon/sprite.py` makes the icons in `ui/index.html` from Lucide.

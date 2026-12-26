@@ -1,6 +1,6 @@
 import { invoke } from "../api.js";
 import { wide } from "../list.js";
-import { copyable, el, empty, failure, icon, round } from "../ui.js";
+import { copyable, el, empty, failure, icon, round, sign } from "../ui.js";
 
 const hex = (n) => n.toString(16).padStart(4, "0");
 
@@ -15,7 +15,7 @@ export const devices = {
         const list = await invoke("usb");
         sub.textContent = list.length ? `${list.length} connected` : "";
         box.replaceChildren(...(list.length ? list.map((d) => el("div.device", {},
-          el("span.picture.on", {}, icon("usb")),
+          sign({ icon: "usb" }),
           el("div", {}, el("h3", {}, d.name), el("p", {}, d.vendor || "Unknown maker")),
           copyable(`${hex(d.vendor_id)}:${hex(d.product_id)}`)))
           : [empty("usb", "No USB devices", "Plug one in and look again.")]));

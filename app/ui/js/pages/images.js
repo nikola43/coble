@@ -1,9 +1,9 @@
 import { act, get, pull } from "../api.js";
 import { byName, removeUnused } from "../list.js";
-import { card, fold, head, info } from "../tabs.js";
+import { card, fold, info, things } from "../tabs.js";
 import { ago, bytes, plural } from "../text.js";
-import { button, copyable, dialog, empty } from "../ui.js";
-import { link, nameOf, newContainer, short } from "./containers.js";
+import { button, copyable, dialog, el, empty, failure, meter } from "../ui.js";
+import { newContainer, short, visit } from "./containers.js";
 
 const NATIVE = "arm64";
 
@@ -15,9 +15,11 @@ function row(i) {
   const why = used ? `Used by ${plural(i.Containers, "container")}` : undefined;
   const self = {
     key: i.Id, name: tags.join(" ") || name, title: tags.length > 1 ? `${name} and ${tags.length - 1} more` : name,
-    detail: `${bytes(i.Size)} · ${ago(i.Created)}`, icon: "package", tone: used ? "on" : "",
+    detail: `${bytes(i.Size)} · ${ago(i.Created)}`, sign: tags.length ? { flags: [tags[0]] } : { icon: "package" }, tone: used ? "on" : "",
+    state: [bytes(i.Size), used ? `used by ${plural(i.Containers, "container")}` : "not used by any container"].join(", "),
     badge: arch && arch !== NATIVE ? arch : null, data: { ...i, tags, arch },
     remove: (page) => !used && remove(self, page),
+    buttons: (page) => [tags.length && { label: "New Container", icon: "play", kind: "primary", run: () => newContainer(page, { image: tags[0] }) }],
     actions: (page) => [{ label: `Delete ${name}`, icon: "trash-2", disabled: used, why, run: () => remove(self, page) }],
     menu: (page) => [
       { label: "New Container…", icon: "play", disabled: !tags.length, run: () => newContainer(page, { image: tags[0] }) },
@@ -60,6 +62,22 @@ const pullImage = (page, image = "") => dialog({
   },
 });
 
+/** Where the size of an image comes from, the newest step first. */
+const layers = {
+  id: "layers", title: "Layers",
+  show(body, { key }) {
+    const box = el("ol.layers", {});
+    body.append(box);
+    get(`/images/${key}/history`).then((list) => {
+      const most = Math.max(1, ...list.map((l) => l.Size));
+      box.replaceChildren(...list.map((l) => {
+        const step = l.CreatedBy.replace(/^\/bin\/sh -c #\(nop\)\s*/, "").replace(/^(RUN )?\/bin\/sh -c /, "RUN ").replace(/ # buildkit$/, "") || l.Comment;
+        return el("li", {}, el("strong", {}, l.Size ? bytes(l.Size) : "–"), meter(l.Size / most), el("code", { title: step }, step));
+      }));
+    }, (error) => box.replaceChildren(failure(error)));
+  },
+};
+
 export const images = {
   id: "images", title: "Images", icon: "package", kinds: ["image", "container"],
   sorts: [
@@ -87,22 +105,18 @@ export const images = {
     return Object.assign(groups, { total: usage.ImageUsage?.TotalSize ?? usage.LayersSize });
   },
   subtitle: ({ total }) => `${bytes(total ?? 0)} in total`,
-  tabs: () => [info(async ({ key, title, tone, data }, page) => {
+  tabs: () => [info(async ({ key, data }, page) => {
     const [i, containers] = await Promise.all([get(`/images/${key}/json`), get("/containers/json?all=1")]);
     const c = i.Config ?? {}, line = (v) => (v?.length ? copyable(v.join(" ")) : null);
     return [
-      head({
-        picture: "package", tone, name: title, state: tone ? "In use" : "Unused",
-        actions: data.tags.length ? [button("New Container", () => newContainer(page, { image: data.tags[0] }), { icon: "play" })] : [],
-      }),
       card(null, [
         ["Names", data.tags.map((t) => copyable(t))],
         ["ID", copyable(i.Id, i.Id.slice(7, 19))],
         ["Size", bytes(data.Size)],
         ["Created", ago(i.Created)],
         ["Platform", `${i.Os}/${data.arch ?? i.Architecture}${data.arch && data.arch !== NATIVE ? ", translated on this Mac" : ""}`],
-        ["Used by", containers.filter((x) => x.ImageID === key || x.Image === key).map((x) => link(nameOf(x), () => page.app.go("containers", x.Id)))],
       ]),
+      things("Used by", containers.filter((x) => x.ImageID === key || x.Image === key).map((x) => visit(x, page))),
       card("Starts with", [
         ["Entrypoint", line(c.Entrypoint)], ["Command", line(c.Cmd)], ["User", c.User], ["Folder", c.WorkingDir],
         ["Ports", Object.keys(c.ExposedPorts ?? {})], ["Volumes", Object.keys(c.Volumes ?? {})],
@@ -110,7 +124,7 @@ export const images = {
       fold("Environment", (c.Env ?? []).map((v) => [v.slice(0, v.indexOf("=")), v.slice(v.indexOf("=") + 1)])),
       fold("Labels", Object.entries(c.Labels ?? {})),
     ];
-  })],
+  }), layers],
   nothing: (page) => empty("package", "No images", "An image is what a container starts from.",
     button("Pull Image", () => pullImage(page), { kind: "primary" })),
 };

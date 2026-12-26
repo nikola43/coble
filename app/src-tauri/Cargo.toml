@@ -11,6 +11,7 @@ license = "Apache-2.0"
 tauri-build = { version = "2", default-features = false }
 
 [dependencies]
+anyhow = "1" # the engine's own code for its settings uses it
 libc = "0.2"
 # All three are in Tauri's tree already. For the few things that Tauri does not offer.
 objc2 = { version = "0.6", default-features = false }

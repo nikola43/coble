@@ -10,7 +10,7 @@ before=$(pids); bash $S/release.sh start; sleep 12; P=$(pgrep -f "$S/CobleReleas
 echo "app $P, helpers: $(ps -o comm= -p $(echo $W | tr ' ' ,) | xargs -n1 basename | tr '\n' ' ')"
 show "window open, 12 s after the start"
 a=$(cpu); sleep 15; b=$(cpu); echo "CPU while nothing happens: $(echo "($b - $a) * 100 / 15" | bc -l | cut -c1-5) %"
-for item in Volumes Images Builds Networks Pods Services Machines "Activity Monitor" Commands Devices Containers; do ax "click menu item \"$item\" of menu 1 of menu bar item \"View\" of menu bar 1" >/dev/null; sleep 1.2; done; sleep 6
+for item in Volumes Images Builds Networks Pods Services Machines Overview Commands Devices Containers; do ax "click menu item \"$item\" of menu 1 of menu bar item \"View\" of menu bar 1" >/dev/null; sleep 1.2; done; sleep 6
 show "after a visit to all pages"
 ax 'click (first button of window 1 whose subrole is "AXCloseButton")' >/dev/null; sleep 4; left=$(for w in $W; do kill -0 $w 2>/dev/null && ps -o comm= -p $w | xargs basename; done | tr '\n' ' '); echo "helpers left after closing: ${left:-none}"
 W=$(for w in $W; do kill -0 $w 2>/dev/null && echo $w; done | tr '\n' ' '); sleep 8; show "window closed"

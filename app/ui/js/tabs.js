@@ -1,14 +1,17 @@
 // Tabs that several kinds of things share. `show(body, row, page)` returns { update(row), close() }.
-import { jsonLines, query, stream } from "./api.js";
-import { button, copy, el, empty, failure, icon, round, Tile } from "./ui.js";
-import { ansi, bytes, percent } from "./text.js";
+import { get, query, stream } from "./api.js";
+import { button, copy, el, failure, icon, round, Tile } from "./ui.js";
+import { ansi, bytes, percent, plural } from "./text.js";
 
-/** @param load async (row, page) => nodes */
-export const info = (load) => ({
-  id: "info", title: "Info",
+/**
+ * @param load async (row, page) => nodes
+ * @param running row => container id, or null when it is not running. With it there are live numbers on top.
+ */
+export const info = (load, running) => ({
+  id: "info", title: "Info", needs: running,
   show(body, row, page) {
-    const box = el("div.info", {});
-    body.append(box);
+    const id = running?.(row), numbers = id && live(id), box = el("div.info", {});
+    body.append(...(numbers ? [numbers.node] : []), box);
     let turn = 0;
     const update = async (row) => {
       const mine = ++turn;
@@ -26,15 +29,9 @@ export const info = (load) => ({
       }
     };
     update(row);
-    return { update, close: () => { turn++; } };
+    return { update, close() { turn++; numbers?.stop(); } };
   },
 });
-
-export const head = ({ picture, tone, name, state, actions = [] }) =>
-  el("header.head", {},
-    el(`span.picture.big${tone ? `.${tone}` : ""}`, {}, icon(picture)),
-    el("div", {}, el("h2", {}, name), state && el("p", {}, state)),
-    el("div.buttons", {}, actions));
 
 const pairs = (list) => el("dl", {}, list
   .map(([name, value]) => [name, [value].flat().filter((v) => v != null && v !== false && v !== "")])
@@ -47,15 +44,21 @@ export const card = (title, list) => {
   return body.children.length ? el("section.card", {}, title && el("h3", {}, title), body) : null;
 };
 
+/** @param list of `thing`, the ways to other pages */
+export const things = (title, list) => (list.length ? el("section.card.things", {}, el("h3", {}, title), list) : null);
+
 /** Long lists stay closed. Environment variables often hold secrets. */
 export const fold = (title, list) => list.length ? el("details.card", { "data-name": title },
   el("summary", {}, icon("chevron-right"), title, el("span", {}, String(list.length))), pairs(list)) : null;
 
 const MOST = 5000;
+/** Marks what the filter found, without changing the lines. Only one log is visible at a time. */
+const HITS = new Highlight();
+CSS.highlights.set("hit", HITS);
 
 /** Shows text that keeps coming. */
 export class LogView {
-  #lines; #waiting = []; #rest = new Map(); #frame = 0; #timer = 0; #follow = true; #filter = ""; #jump; #style = new Map();
+  #lines; #waiting = []; #rest = new Map(); #frame = 0; #timer = 0; #follow = true; #filter = ""; #jump; #found; #style = new Map();
 
   constructor(body, { tools = [], waiting = "Nothing written yet" } = {}) {
     this.#lines = el("div.lines", {
@@ -71,12 +74,16 @@ export class LogView {
       type: "search", placeholder: "Filter", "aria-label": "Filter lines", spellcheck: false, autocorrect: "off",
       oninput: () => {
         this.#filter = filter.value.toLowerCase();
+        HITS.clear();
         for (const line of this.#lines.children) this.#sift(line);
+        this.#tally();
         this.#scroll();
       },
     });
+    this.#found = el("span.found", { role: "status" });
+    HITS.clear();
     body.append(el("div.log", {},
-      el("div.tools", {}, filter, tools,
+      el("div.tools", {}, filter, this.#found, tools,
         round("Copy everything", "copy", () => copy(this.text())),
         round("Clear", "ban", () => this.clear())),
       this.#lines, this.#jump));
@@ -127,10 +134,30 @@ export class LogView {
     this.#waiting = [];
     this.#lines.append(page);
     for (let extra = this.#lines.children.length - MOST; extra > 0; extra--) this.#lines.firstChild.remove();
+    this.#tally();
     this.#scroll();
   }
 
-  #sift(line) { line.hidden = !!this.#filter && !line.textContent.toLowerCase().includes(this.#filter); }
+  #sift(line) {
+    line.hidden = !!this.#filter && !line.textContent.toLowerCase().includes(this.#filter);
+    if (!this.#filter || line.hidden || HITS.size > 2000) return; // more marks than anybody looks at
+    // ponytail: what is found across two colours is not marked, only shown
+    const texts = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    for (let node; (node = texts.nextNode());) {
+      const at = node.data.toLowerCase().indexOf(this.#filter);
+      if (at < 0) continue;
+      const range = new Range();
+      range.setStart(node, at);
+      range.setEnd(node, at + this.#filter.length);
+      HITS.add(range);
+    }
+  }
+
+  #tally() {
+    const n = this.#filter && [...this.#lines.children].filter((l) => !l.hidden).length;
+    this.#found.textContent = this.#filter ? plural(n, "line") : "";
+  }
+
   #scroll() { if (this.#follow) this.#lines.scrollTop = this.#lines.scrollHeight; }
 }
 
@@ -216,30 +243,46 @@ export const tiles = () => ({
   disk: new Tile("Disk", "hard-drive", (n) => `${bytes(n)}/s`, 1e5),
 });
 
-/** @param id row => container id, or null when it is not running */
-export const stats = (id) => ({
-  id: "stats", title: "Stats", needs: id,
-  show(body, row) {
-    const container = id(row);
-    if (!container) {
-      body.append(empty("activity", "Not running", "Numbers appear here while it runs."));
-      return;
-    }
-    const t = tiles();
-    body.append(el("div.tiles", {}, Object.values(t).map((tile) => tile.node)));
-    let before = null;
-    const stop = stream("GET", `/containers/${container}/stats?stream=1`, {
-      out: jsonLines((now) => {
-        if (before) {
-          const u = usage(now, before);
-          t.cpu.push(u.cpu, `100 % is one of ${u.cores} cores`);
-          t.memory.push(u.memory, `${u.processes} ${u.processes === 1 ? "process" : "processes"}`);
-          t.network.push(u.down + u.up, `${bytes(u.totals.down)} received, ${bytes(u.totals.up)} sent`);
-          t.disk.push(u.read + u.write, `${bytes(u.totals.read)} read, ${bytes(u.totals.write)} written`);
-        }
-        before = now;
-      }),
+const EVERY = 2000;
+
+/** Does `work` now and every two seconds, but only while somebody can see the window. Never twice at once. */
+export function repeat(work) {
+  let timer = 0, open = true, times = 0, going = null, again = false;
+  const now = () => {
+    again = !!going;
+    return going ??= (async () => {
+      clearTimeout(timer);
+      do {
+        again = false;
+        if (open && !document.hidden) await work();
+      } while (again);
+    })().finally(() => {
+      going = null;
+      if (open && !document.hidden) timer = setTimeout(now, times++ ? EVERY : 700); // speeds need two samples
     });
-    return { close: stop };
-  },
-});
+  };
+  document.addEventListener("visibilitychange", now);
+  now();
+  return { now, stop() { open = false; clearTimeout(timer); document.removeEventListener("visibilitychange", now); } };
+}
+
+export const counters = (id) => get(`/containers/${id}/stats?stream=false&one-shot=true`).catch(() => null);
+
+/** What one container uses right now. */
+function live(id) {
+  const t = tiles();
+  let before = null;
+  const { stop } = repeat(async () => {
+    const now = await counters(id);
+    if (!now?.read) return;
+    if (before) {
+      const u = usage(now, before);
+      t.cpu.push(u.cpu, "of one core");
+      t.memory.push(u.memory, plural(u.processes, "process", "processes"));
+      t.network.push(u.down + u.up, `${bytes(u.totals.down)} in, ${bytes(u.totals.up)} out`);
+      t.disk.push(u.read + u.write, `${bytes(u.totals.read)} in, ${bytes(u.totals.write)} out`);
+    }
+    before = now;
+  });
+  return { node: el("div.tiles", {}, Object.values(t).map((tile) => tile.node)), stop };
+}
