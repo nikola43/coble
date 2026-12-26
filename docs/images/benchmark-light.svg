@@ -1,52 +1,56 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 446" width="860" height="446" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13.5">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 480" width="860" height="480" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13.5">
 <title>Coble compared with OrbStack: time and memory in percent of OrbStack's, shorter is better</title>
-<text x="487.4372848594469" y="20" text-anchor="middle" fill="#1f2328" font-weight="600">OrbStack = 100 %</text>
+<text x="503.8461538461538" y="20" text-anchor="middle" fill="#1f2328" font-weight="600">OrbStack = 100 %</text>
 <text x="250" y="20" fill="#59636e">shorter is better</text>
 <text x="846" y="20" text-anchor="end" fill="#59636e">Coble / OrbStack</text>
-<path d="M250 30V420" stroke="#d1d9e0"/>
-<path d="M487.4 30v11M487.4 41v34M487.4 75v34M487.4 143v34M487.4 211v34M487.4 245v34M487.4 279v34M487.4 313v34M487.4 381v34" stroke="#59636e" stroke-width="1.5" stroke-dasharray="2 4"/>
+<path d="M250 30V454" stroke="#d1d9e0"/>
+<path d="M503.8 30v11M503.8 41v34M503.8 75v34M503.8 109v34M503.8 143v34M503.8 211v34M503.8 245v34M503.8 279v34M503.8 313v34M503.8 347v34M503.8 415v34" stroke="#59636e" stroke-width="1.5" stroke-dasharray="2 4"/>
 <text x="236" y="63" text-anchor="end" fill="#1f2328">Compose: web, cache and database</text>
-<path d="M250 50h152.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-152.3z" fill="#0a7a81"/>
-<text x="415.3" y="63" fill="#1f2328" font-weight="600">66 %</text>
-<text x="846" y="63" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">2,353 / 3,573 ms</text>
+<path d="M250 50h175.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-175.1z" fill="#0a7a81"/>
+<text x="438.1" y="63" fill="#1f2328" font-weight="600">71 %</text>
+<text x="846" y="63" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">1,842 / 2,610 ms</text>
 <text x="236" y="97" text-anchor="end" fill="#1f2328">New PostgreSQL until healthy</text>
-<path d="M250 84h136.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-136.0z" fill="#0a7a81"/>
-<text x="399.0" y="97" fill="#1f2328" font-weight="600">59 %</text>
-<text x="846" y="97" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">1,382 / 2,344 ms</text>
+<path d="M250 84h129.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-129.3z" fill="#0a7a81"/>
+<text x="392.3" y="97" fill="#1f2328" font-weight="600">53 %</text>
+<text x="846" y="97" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">1,135 / 2,161 ms</text>
 <text x="236" y="131" text-anchor="end" fill="#1f2328">Run a container</text>
-<path d="M250 118h220.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-220.7z" fill="#0a7a81"/>
-<text x="483.7" y="131" fill="#1f2328" font-weight="600">95 %</text>
-<text x="846" y="131" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">135 / 143 ms</text>
+<path d="M250 118h181.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-181.2z" fill="#0a7a81"/>
+<text x="444.2" y="131" fill="#1f2328" font-weight="600">73 %</text>
+<text x="846" y="131" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">111 / 152 ms</text>
 <text x="236" y="165" text-anchor="end" fill="#1f2328">Command in a running container</text>
-<path d="M250 152h326.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-326.0z" fill="#0a7a81"/>
-<text x="589.0" y="165" fill="#1f2328" font-weight="600">139 %</text>
-<text x="846" y="165" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">41 / 29 ms</text>
-<text x="236" y="199" text-anchor="end" fill="#1f2328">Unpack 20,000 files on the Mac</text>
-<path d="M250 186h207.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-207.8z" fill="#0a7a81"/>
-<text x="470.8" y="199" fill="#1f2328" font-weight="600">89 %</text>
-<text x="846" y="199" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">2,640 / 2,960 ms</text>
-<text x="236" y="233" text-anchor="end" fill="#1f2328">Read 20,000 files on the Mac</text>
-<path d="M250 220h160.5a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-160.5z" fill="#0a7a81"/>
-<text x="423.5" y="233" fill="#1f2328" font-weight="600">69 %</text>
-<text x="846" y="233" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">1,150 / 1,660 ms</text>
-<text x="236" y="267" text-anchor="end" fill="#1f2328">Delete 40,000 files in a volume</text>
-<path d="M250 254h67.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-67.8z" fill="#0a7a81"/>
-<text x="330.8" y="267" fill="#1f2328" font-weight="600">30 %</text>
-<text x="846" y="267" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">130 / 430 ms</text>
-<text x="236" y="301" text-anchor="end" fill="#1f2328">Write 1 GB to a volume</text>
-<path d="M250 288h307.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-307.4z" fill="#0a7a81"/>
-<text x="570.4" y="301" fill="#1f2328" font-weight="600">131 %</text>
-<text x="846" y="301" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">800 / 610 ms</text>
-<text x="236" y="335" text-anchor="end" fill="#1f2328">Start Node made for amd64</text>
-<path d="M250 322h164.5a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-164.5z" fill="#0a7a81"/>
-<text x="427.5" y="335" fill="#1f2328" font-weight="600">71 %</text>
-<text x="846" y="335" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">493 / 694 ms</text>
-<text x="236" y="369" text-anchor="end" fill="#1f2328">PostgreSQL, 16 clients</text>
-<path d="M250 356h212.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-212.2z" fill="#0a7a81"/>
-<text x="475.2" y="369" fill="#1f2328" font-weight="600">91 %</text>
-<text x="846" y="369" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">192,260 / 175,025 queries/s</text>
-<text x="236" y="403" text-anchor="end" fill="#1f2328">PostgreSQL, 1 client</text>
-<path d="M250 390h276.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-276.9z" fill="#0a7a81"/>
-<text x="539.9" y="403" fill="#1f2328" font-weight="600">118 %</text>
-<text x="846" y="403" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">42,846 / 50,686 queries/s</text>
+<path d="M250 152h173.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-173.2z" fill="#0a7a81"/>
+<text x="436.2" y="165" fill="#1f2328" font-weight="600">70 %</text>
+<text x="846" y="165" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">26 / 38 ms</text>
+<text x="236" y="199" text-anchor="end" fill="#1f2328">Memory at rest, with Kubernetes</text>
+<path d="M250 186h206.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-206.3z" fill="#0a7a81"/>
+<text x="469.3" y="199" fill="#1f2328" font-weight="600">83 %</text>
+<text x="846" y="199" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">739 / 892 MB</text>
+<text x="236" y="233" text-anchor="end" fill="#1f2328">Unpack 20,000 files on the Mac</text>
+<path d="M250 220h182.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-182.8z" fill="#0a7a81"/>
+<text x="445.8" y="233" fill="#1f2328" font-weight="600">74 %</text>
+<text x="846" y="233" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">2,590 / 3,520 ms</text>
+<text x="236" y="267" text-anchor="end" fill="#1f2328">Read 20,000 files on the Mac</text>
+<path d="M250 254h176.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-176.4z" fill="#0a7a81"/>
+<text x="439.4" y="267" fill="#1f2328" font-weight="600">71 %</text>
+<text x="846" y="267" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">1,130 / 1,590 ms</text>
+<text x="236" y="301" text-anchor="end" fill="#1f2328">Delete 40,000 files in a volume</text>
+<path d="M250 288h95.7a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-95.7z" fill="#0a7a81"/>
+<text x="358.7" y="301" fill="#1f2328" font-weight="600">39 %</text>
+<text x="846" y="301" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">110 / 280 ms</text>
+<text x="236" y="335" text-anchor="end" fill="#1f2328">Write 1 GB to a volume</text>
+<path d="M250 322h180.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-180.9z" fill="#0a7a81"/>
+<text x="443.9" y="335" fill="#1f2328" font-weight="600">73 %</text>
+<text x="846" y="335" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">510 / 700 ms</text>
+<text x="236" y="369" text-anchor="end" fill="#1f2328">Start Node made for amd64</text>
+<path d="M250 356h176.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-176.8z" fill="#0a7a81"/>
+<text x="439.8" y="369" fill="#1f2328" font-weight="600">71 %</text>
+<text x="846" y="369" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">389 / 546 ms</text>
+<text x="236" y="403" text-anchor="end" fill="#1f2328">PostgreSQL, 16 clients</text>
+<path d="M250 390h202.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-202.8z" fill="#0a7a81"/>
+<text x="465.8" y="403" fill="#1f2328" font-weight="600">81 %</text>
+<text x="846" y="403" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">212,848 / 173,393 queries/s</text>
+<text x="236" y="437" text-anchor="end" fill="#1f2328">PostgreSQL, 1 client</text>
+<path d="M250 424h288.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-288.0z" fill="#0a7a81"/>
+<text x="551.0" y="437" fill="#1f2328" font-weight="600">115 %</text>
+<text x="846" y="437" text-anchor="end" fill="#59636e" style="font-variant-numeric:tabular-nums">47,630 / 54,793 queries/s</text>
 </svg>

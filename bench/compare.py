@@ -72,12 +72,12 @@ def warm(engine):
     timed("rm -f a running container, ms", engine, "rm", "-f", "coble-bench")
 
 
-def compose(engine):
+def compose(engine, test="", interval="100ms"):  # often, so that the time shows the start and not the wait for a check
     with tempfile.TemporaryDirectory() as folder:
-        pathlib.Path(folder, "compose.yaml").write_text(COMPOSE)
+        pathlib.Path(folder, "compose.yaml").write_text(COMPOSE.replace("100ms", interval))
         project = ("compose", "--project-directory", folder, "-p", "coble-bench")
-        timed("compose up --wait: web, cache, database, ms", engine, *project, "up", "-d", "--wait")
-        timed("compose down -v, ms", engine, *project, "down", "-v")
+        timed(f"{test}compose up --wait: web, cache, database, ms", engine, *project, "up", "-d", "--wait")
+        timed(f"{test}compose down -v, ms", engine, *project, "down", "-v")
 
 
 def files(engine):
@@ -90,15 +90,16 @@ def files(engine):
 
 
 def article(engine):
-    """Files and a database's first start in the article's own form."""
+    """Files, Compose and a database's first start in the article's own form: health checks once a second."""
     out = docker(engine, "run", "--rm", "-v", f"{HERE}/files.sh:/files.sh:ro", "-v", f"{MOUNT}:/bench", ALPINE,
                  "sh", "/files.sh", "/bench", "article")
     for line in out.splitlines():
         test, ms = line.split()
         note(f"article: {test}, ms", engine, float(ms))
+    compose(engine, "article: ", "1s")
     start = time.monotonic()
-    docker(engine, "run", "-d", "--name", "coble-bench", "-e", "POSTGRES_PASSWORD=example", "--health-retries", "600",
-           "--health-cmd", "pg_isready -U postgres", "--health-interval", "100ms", POSTGRES)
+    docker(engine, "run", "-d", "--name", "coble-bench", "-e", "POSTGRES_PASSWORD=example", "--health-retries", "60",
+           "--health-cmd", "pg_isready -U postgres", "--health-interval", "1s", POSTGRES)
     try:
         while docker(engine, "inspect", "-f", "{{.State.Health.Status}}", "coble-bench").strip() != "healthy":
             time.sleep(0.02)

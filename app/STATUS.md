@@ -13,8 +13,8 @@ Rust + Tauri 2 in `src-tauri/` (its own workspace), plain HTML, CSS and ES modul
 - The page has only a temporary store. Last page, sidebar and window frame are in the app's normal settings (`defaults read dev.coble.app`).
 
 ## Verified in the running app
-Started by launchd under a label of its own, with a stub in place of `coble up`. The rows with a script were run again on the
-final engine (2026-12-23); what was done by hand was done on the engine of 11:49.
+Started by launchd under a label of its own, with a stub in place of `coble up`. The rows with a script were run again on
+2026-12-26, except for `t-logs.sh` and `t-distros.mjs`; those and what was done by hand are from 2026-12-23.
 
 | What | How |
 |---|---|
@@ -43,11 +43,11 @@ final engine (2026-12-23); what was done by hand was done on the engine of 11:49
 ## Measured (release build, M1 Pro)
 | | |
 |---|---|
-| Coble.app | 135 MB, of it Linux root image 105, kernel 22, app 4.7, engine 3.0 |
-| From launch to a filled Containers list | 0.50 s (median of 14; 0.64 s while other measurements were running) |
-| Memory, window open | 89 MB, 100 MB after a visit to all pages (app and three WebKit processes) |
-| Memory, window closed | 37 MB, one process |
-| Processor while nothing happens | 0.07 % open, 0 % closed |
+| Coble.app | 134 MB, of it Linux root image 104, kernel 22, app 4.7, engine 3.0 |
+| From launch to a filled Containers list | 0.50 s (median of 14, on 23 December, before the new look) |
+| Memory, window open | 94 to 103 MB, 110 MB after a visit to all pages (app and three WebKit processes) |
+| Memory, window closed | 34 MB, one process |
+| Processor while nothing happens | 0.07 % open, about 0.1 % closed |
 
 ## Needed from the engine: done
 `coble up` waits for the socket, a login starts no VM (both in `test/launchd.sh`), and process 1 lives in the control
