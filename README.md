@@ -1,20 +1,49 @@
-# Coble
+<p align="center"><img src="docs/images/banner.svg" width="100%" alt="Coble: Linux containers on a Mac, in one small Rust process that is gone when you don't use it"></p>
 
-Linux containers on a Mac, in one small Rust process that is gone when you don't use it.
+<p align="center">
+  <a href="LICENSE"><img alt="Licence: Apache 2.0" src="https://img.shields.io/badge/licence-Apache_2.0-0a7a81"></a>
+  <img alt="Needs macOS 26 or later" src="https://img.shields.io/badge/macOS-26_or_later-0a7a81?logo=apple&logoColor=white">
+  <img alt="Needs Apple silicon" src="https://img.shields.io/badge/Apple_silicon-only-0a7a81">
+  <img alt="Written in Rust, app made with Tauri 2" src="https://img.shields.io/badge/Rust_+_Tauri_2-0a7a81?logo=rust&logoColor=white">
+</p>
 
-Coble is a Docker engine with a desktop app. The `docker` and `docker compose` commands, your
-images and your Compose files work as they are. The first `docker` command starts a small Linux
-virtual machine in about half a second. A minute after the last container has stopped, it powers
-off again and uses no memory and no CPU at all.
+**Coble is a fast and very small Docker engine for the Mac, with a desktop app.** The `docker` and
+`docker compose` commands, your images and your Compose files work as they are. The first `docker`
+command starts a small Linux virtual machine in half a second. A minute after the last
+container has stopped, it powers off again and uses no memory and no processor at all.
 
-- **Needs** a Mac with Apple silicon and macOS 26 or later. Intel Macs are not supported.
-- **Free of root.** No admin password, no kernel extension, no helper tool.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/containers-dark.png">
+  <img src="docs/images/containers-light.png" alt="The Containers page of the app: a Compose project with five running services, next to it the processor, memory, network and disk use of one of them">
+</picture>
+
+| **0.5 s** | **290 MB** | **0** | **2×** |
+|:---:|:---:|:---:|:---:|
+| from powered off to a Docker that answers | all of it together, freshly started, with one nginx | megabytes and percent, a minute after the last container | as fast as OrbStack at `docker run`, on the same Mac |
+
+- **One process.** The virtual machine, its network, the files of your Mac and the Docker socket are one
+  Rust program. No helper tools, no admin password, no kernel extension, no account.
+- **Your files at full speed.** Folders of the Mac are read and written faster than in OrbStack, and hot
+  reload gets its events.
+- **Names instead of ports.** `web.shop.coble.local` is the service `web` of the project `shop`, also
+  when it publishes nothing.
+- **Kubernetes** with one switch. It uses the images that you have just built.
+- **Linux machines.** Debian, Ubuntu, Fedora and six more, each with its own init and your folders.
+- **Images for amd64** run, too, faster than in OrbStack.
 
 ## Compared with OrbStack
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
+  <img src="docs/images/benchmark-light.svg" alt="Bar chart: time and memory of Coble in percent of OrbStack's. The same numbers are in the table below">
+</picture>
 
 Coble against OrbStack 2.2.5, taking turns on the same Mac (M1 Pro, 16 GB, macOS 27.0.1, 23 December
 2026), both with 10 processors and a ceiling of 8 GB. Medians; the last column says who is faster or
 needs less.
+
+<details>
+<summary><b>All the numbers</b></summary>
 
 | | Coble | OrbStack | |
 |---|---:|---:|---|
@@ -35,12 +64,14 @@ needs less.
 | Start Node for amd64, ms | 477 | 855 | **1.8×** |
 | Python loop, amd64, ms | 1,194 | 1,537 | **1.3×** |
 
+</details>
+
 **Where OrbStack is ahead:** a database with a single client gets about 15 % more answers per second,
 and with Kubernetes on, OrbStack uses less of the processor at rest.
 
 **Memory and processor at rest** are compared with Kubernetes on in both, because this OrbStack runs that
-way. Without it, Coble needs 545 MB and 1.2 % with one nginx, and nothing at all a minute after the last
-container has stopped.
+way. Without it, Coble needs 290 MB and 1 % with one nginx when freshly started, about 560 MB after hours of
+heavy work, and nothing at all a minute after the last container has stopped.
 
 **Start:** from powered off, Coble answers after 0.5 s, and the first container is done after 0.65 s.
 This OrbStack had containers running and was not stopped for the test;
@@ -49,6 +80,23 @@ This OrbStack had containers running and was not stopped for the test;
 
 `bench/compare.py` repeats all of this on your Mac. Every value and the method are in
 [docs/PLAN.md](docs/PLAN.md#6-results).
+
+## The app
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview-light.png" alt="The Overview page: use of processor, memory, network and disk, every running container by memory, and what takes up space">
+</picture>
+
+| | |
+|:---:|:---:|
+| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png">  <img src="docs/images/logs-light.png" alt="Logs of a container"></picture><br>**Logs** that keep up with millions of lines | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/machine-dark.png">  <img src="docs/images/machine-light.png" alt="A terminal in a Debian machine"></picture><br>**Linux machines** with a terminal |
+| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kubernetes-dark.png">  <img src="docs/images/kubernetes-light.png" alt="Pods of the Kubernetes cluster"></picture><br>**Kubernetes:** pods and services | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.png">  <img src="docs/images/files-light.png" alt="Files in a volume"></picture><br>**Files** in volumes and containers |
+| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/images-dark.png">  <img src="docs/images/images-light.png" alt="Layers of an image"></picture><br>**Images** and what is in their layers | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">  <img src="docs/images/search-light.png" alt="The search over everything"></picture><br>**⌘K** finds and does everything |
+
+Every image and every machine has a flag of its own, made from its name, so you find it without reading.
+The app stays in the menu bar and uses less than 40 MB while its window is closed. Looking around in it
+never wakes the engine.
 
 ## Install
 
@@ -77,16 +125,27 @@ docker run --rm hello-world
 context named `coble`. Your other Docker engines and contexts stay as they are.
 `coble uninstall` removes both again and keeps your images and volumes, which are in `~/.coble`.
 
-## The app
+## How it works
 
-- **Docker:** containers with their logs, terminal, files and use of the processor, memory and network;
-  volumes, images, builds and networks.
-- **Kubernetes:** one switch starts a small cluster ([k3s](https://k3s.io)) that uses the same images.
-- **Linux machines:** Ubuntu, Debian, Fedora, Rocky, Alma, openSUSE, Kali and Alpine, each with its
-  own init, a user named like you and your Mac's folders.
+```mermaid
+flowchart TB
+  cli["docker · docker compose · Coble.app"] --> socket["~/.coble/docker.sock<br>held by launchd: nothing runs until something connects"]
+  socket --> coble
+  subgraph coble["coble: one process on the Mac"]
+    direction LR
+    vmm["virtual machine monitor<br>(libkrun, Hypervisor.framework)"] ~~~ net["network and ports<br>(vmnet)"] ~~~ files["files of the Mac<br>(virtio-fs)"]
+  end
+  coble --> linux
+  subgraph linux["Linux 7.3 in the virtual machine"]
+    direction LR
+    agent["coble-agent<br>first process"] --> docker["dockerd, containerd"] --> c["your containers"]
+  end
+```
 
-It stays in the menu bar and uses less than 40 MB while its window is closed. Looking around in it never
-wakes the engine.
+Three things make most of the difference: requests for files are answered on the processor thread that made
+them, the Linux kernel is [patched](guest/kernel.patch) for life in a virtual machine on Apple's processors,
+and everything that isn't used goes back to macOS. [docs/PLAN.md](docs/PLAN.md) has every step with its
+measured effect, and what was tried and dropped.
 
 ## Commands
 

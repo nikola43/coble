@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" role="img" aria-labelledby="t">
+  <title id="t">Coble: Linux containers on a Mac, light and fast</title>
+  <style>
+    .boat { animation: bob 7s ease-in-out infinite; transform-origin: 250px 300px }
+    .near { animation: drift 11s linear infinite }
+    .far { animation: drift 19s linear infinite reverse }
+    .flag { animation: flutter 3.4s ease-in-out infinite }
+    @keyframes bob { 50% { transform: translateY(7px) rotate(-1.6deg) } }
+    @keyframes drift { to { transform: translateX(320px) } }
+    @keyframes flutter { 50% { transform: skewX(-7deg) } }
+    @media (prefers-reduced-motion: reduce) { * { animation: none !important } }
+  </style>
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#22b8ac"/><stop offset=".72" stop-color="#0b7a82"/><stop offset="1" stop-color="#0a5d68"/></linearGradient>
+    <linearGradient id="hull" x1="0" y1="0" x2="0" y2="1"><stop stop-color="#fbfffe"/><stop offset="1" stop-color="#cfe8e4"/></linearGradient>
+    <radialGradient id="sun" cx=".79" cy=".1" r=".75"><stop stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff" stop-opacity="0"/></radialGradient>
+    <clipPath id="card"><rect width="1280" height="400" rx="28"/></clipPath>
+    <clipPath id="f"><rect width="24" height="24" rx="3"/></clipPath>
+  </defs>
+  <g clip-path="url(#card)">
+    <path fill="url(#sky)" d="M0 0h1280v400H0z"/><path fill="url(#sun)" d="M0 0h1280v400H0z"/>
+    <path d="M330.0 40.0L354.5 43.2L379.0 46.2L403.5 48.9L428.0 51.4L452.5 53.6L477.0 55.6L501.5 57.3L526.0 58.8L550.5 60.0L575.0 61.0L599.5 61.7L624.0 62.2L648.5 62.4L673.0 62.4L697.5 62.1L722.0 61.6L746.5 60.8L771.0 59.8L795.5 58.5L820.0 57.0L844.5 55.2L869.0 53.2L893.5 50.9L918.0 48.4L942.5 45.6L967.0 42.6L991.5 39.3L1016.0 35.8L1040.5 32.0L1065.0 28.0L1089.5 23.7L1114.0 19.2L1138.5 14.4L1163.0 9.4L1187.5 4.1L1212.0 -1.4L1236.5 -7.2L1261.0 -13.2L1285.5 -19.5L1310.0 -26.0" fill="none" stroke="#fff" stroke-opacity=".55" stroke-width="2"/>
+    <g transform="translate(364.3 44.4) rotate(6.8) scale(1.5)"><g class="flag" style="animation-delay:0.00s"><g clip-path="url(#f)"><path fill="#f2faf8" d="M0 0h24v24H0z"/><path fill="#3a7be0" fill-rule="evenodd" d="M0 12h24v12H0z"/></g></g></g>
+    <g transform="translate(442.7 52.8) rotate(4.9) scale(1.5)"><g class="flag" style="animation-delay:-0.37s"><g clip-path="url(#f)"><path fill="#149e93" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M0 8h24v8H0z"/></g></g></g>
+    <g transform="translate(521.1 58.5) rotate(3.0) scale(1.5)"><g class="flag" style="animation-delay:-0.74s"><g clip-path="url(#f)"><path fill="#149e93" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M24 0v24H0z"/></g></g></g>
+    <g transform="translate(599.5 61.7) rotate(1.2) scale(1.5)"><g class="flag" style="animation-delay:-1.11s"><g clip-path="url(#f)"><path fill="#f2faf8" d="M0 0h24v24H0z"/><path fill="#ee6a4d" fill-rule="evenodd" d="M7 7h10v10H7z"/></g></g></g>
+    <g transform="translate(677.9 62.4) rotate(-0.7) scale(1.5)"><g class="flag" style="animation-delay:-1.48s"><g clip-path="url(#f)"><path fill="#24478f" d="M0 0h24v24H0z"/><path fill="#ffc451" fill-rule="evenodd" d="M7 7h10v10H7z"/></g></g></g>
+    <g transform="translate(756.3 60.4) rotate(-2.6) scale(1.5)"><g class="flag" style="animation-delay:-1.85s"><g clip-path="url(#f)"><path fill="#2f9e63" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M0 12h24v12H0z"/></g></g></g>
+    <g transform="translate(834.7 56.0) rotate(-4.4) scale(1.5)"><g class="flag" style="animation-delay:-2.22s"><g clip-path="url(#f)"><path fill="#2f9e63" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M0 0h5l7 7 7-7h5v5l-7 7 7 7v5h-5l-7-7-7 7H0v-5l7-7-7-7z"/></g></g></g>
+    <g transform="translate(913.1 48.9) rotate(-6.3) scale(1.5)"><g class="flag" style="animation-delay:-2.59s"><g clip-path="url(#f)"><path fill="#3a7be0" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M12 0h12v24H12z"/></g></g></g>
+    <g transform="translate(991.5 39.3) rotate(-8.1) scale(1.5)"><g class="flag" style="animation-delay:-2.96s"><g clip-path="url(#f)"><path fill="#dc4a74" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M0 0h12v12H0zM12 12h12v12H12z"/></g></g></g>
+    <g transform="translate(1069.9 27.2) rotate(-10.0) scale(1.5)"><g class="flag" style="animation-delay:-3.33s"><g clip-path="url(#f)"><path fill="#ffc451" d="M0 0h24v24H0z"/><path fill="#10333a" fill-rule="evenodd" d="M0 0h12v12H0zM12 12h12v12H12z"/></g></g></g>
+    <g transform="translate(1148.3 12.4) rotate(-11.8) scale(1.5)"><g class="flag" style="animation-delay:-3.70s"><g clip-path="url(#f)"><path fill="#149e93" d="M0 0h24v24H0z"/><path fill="#f2faf8" fill-rule="evenodd" d="M0 12h24v12H0z"/></g></g></g>
+    <g transform="translate(1226.7 -4.8) rotate(-13.5) scale(1.5)"><g class="flag" style="animation-delay:-4.07s"><g clip-path="url(#f)"><path fill="#ffc451" d="M0 0h24v24H0z"/><path fill="#24478f" fill-rule="evenodd" d="M0 0h12v12H0zM12 12h12v12H12z"/></g></g></g>
+    <path class="far" fill="#0a6671" d="M-640 318q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0q80 -15 160 0t160 0V420H-640z"/>
+    <g class="boat">
+      <path d="M330 40V262" stroke="#eafaf7" stroke-width="7" stroke-linecap="round"/>
+      <rect x="196" y="104" width="54" height="54" rx="10" fill="#fbfffe"/>
+      <rect x="165" y="166" width="54" height="54" rx="10" fill="#ffd06a"/><rect x="227" y="166" width="54" height="54" rx="10" fill="#a3e4dc"/>
+      <path fill="url(#hull)" d="M112 228H296c36 0 68-20 84-54 6 76-28 138-88 138H182c-42 0-66-38-70-84z"/>
+      <path d="M126 256H330" stroke="#6fb0b8" stroke-width="7" stroke-linecap="round"/>
+    </g>
+    <path class="near" fill="#07424e" d="M-640 346q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0q80 -17 160 0t160 0V420H-640z"/>
+    <g transform="translate(492 132)" fill="none" stroke="#fff" stroke-width="17" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M81 25A43 43 0 1 0 81 87"/><circle cx="141" cy="69" r="30"/>
+      <path d="M205 2V69"/><circle cx="235" cy="69" r="30"/><path d="M299 2V99"/><path d="M335 69H395A30 30 0 1 0 385 91"/>
+    </g>
+    <g font-family="ui-rounded, 'SF Pro Rounded', -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', sans-serif" fill="#eafaf7">
+      <text x="488" y="286" font-size="29" font-weight="500">Linux containers on a Mac, in one small</text>
+      <text x="488" y="322" font-size="29" font-weight="500">Rust process that is gone when you don’t use it.</text>
+    </g>
+  </g>
+</svg>

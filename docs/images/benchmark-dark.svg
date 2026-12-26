@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 446" width="860" height="446" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="13.5">
+<title>Coble compared with OrbStack: time and memory in percent of OrbStack's, shorter is better</title>
+<text x="503.4930448222566" y="20" text-anchor="middle" fill="#f0f6fc" font-weight="600">OrbStack = 100 %</text>
+<text x="250" y="20" fill="#9198a1">shorter is better</text>
+<text x="846" y="20" text-anchor="end" fill="#9198a1">Coble / OrbStack</text>
+<path d="M250 30V420" stroke="#3d444d"/>
+<path d="M503.5 30V420" stroke="#9198a1" stroke-width="1.5" stroke-dasharray="2 4"/>
+<text x="236" y="63" text-anchor="end" fill="#f0f6fc">Run a container</text>
+<path d="M250 50h109.3a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-109.3z" fill="#3bcfc5"/>
+<text x="372.3" y="63" fill="#f0f6fc" font-weight="600">45 %</text>
+<text x="846" y="63" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">137 / 307 ms</text>
+<text x="236" y="97" text-anchor="end" fill="#f0f6fc">Remove a running container</text>
+<path d="M250 84h105.1a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-105.1z" fill="#3bcfc5"/>
+<text x="368.1" y="97" fill="#f0f6fc" font-weight="600">43 %</text>
+<text x="846" y="97" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">74 / 172 ms</text>
+<text x="236" y="131" text-anchor="end" fill="#f0f6fc">Compose: web, cache and database</text>
+<path d="M250 118h155.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-155.8z" fill="#3bcfc5"/>
+<text x="418.8" y="131" fill="#f0f6fc" font-weight="600">63 %</text>
+<text x="846" y="131" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">2,351 / 3,729 ms</text>
+<text x="236" y="165" text-anchor="end" fill="#f0f6fc">Memory at rest, with Kubernetes</text>
+<path d="M250 152h87.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-87.8z" fill="#3bcfc5"/>
+<text x="350.8" y="165" fill="#f0f6fc" font-weight="600">36 %</text>
+<text x="846" y="165" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">1,301 / 3,591 MB</text>
+<text x="236" y="199" text-anchor="end" fill="#f0f6fc">Unpack 20,000 files on the Mac</text>
+<path d="M250 186h180.8a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-180.8z" fill="#3bcfc5"/>
+<text x="443.8" y="199" fill="#f0f6fc" font-weight="600">73 %</text>
+<text x="846" y="199" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">2,420 / 3,320 ms</text>
+<text x="236" y="233" text-anchor="end" fill="#f0f6fc">Read 20,000 files on the Mac</text>
+<path d="M250 220h149.2a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-149.2z" fill="#3bcfc5"/>
+<text x="412.2" y="233" fill="#f0f6fc" font-weight="600">60 %</text>
+<text x="846" y="233" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">1,070 / 1,770 ms</text>
+<text x="236" y="267" text-anchor="end" fill="#f0f6fc">Write 1 GB to a volume</text>
+<path d="M250 254h117.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-117.4z" fill="#3bcfc5"/>
+<text x="380.4" y="267" fill="#f0f6fc" font-weight="600">48 %</text>
+<text x="846" y="267" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">790 / 1,650 ms</text>
+<text x="236" y="301" text-anchor="end" fill="#f0f6fc">Start Node made for amd64</text>
+<path d="M250 288h137.4a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-137.4z" fill="#3bcfc5"/>
+<text x="400.4" y="301" fill="#f0f6fc" font-weight="600">56 %</text>
+<text x="846" y="301" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">477 / 855 ms</text>
+<text x="236" y="335" text-anchor="end" fill="#f0f6fc">PostgreSQL, 16 clients</text>
+<path d="M250 322h202.9a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-202.9z" fill="#3bcfc5"/>
+<text x="465.9" y="335" fill="#f0f6fc" font-weight="600">82 %</text>
+<text x="846" y="335" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">215,967 / 176,279 queries/s</text>
+<text x="236" y="369" text-anchor="end" fill="#f0f6fc">PostgreSQL, 1 client</text>
+<path d="M250 356h287.5a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-287.5z" fill="#3bcfc5"/>
+<text x="550.5" y="369" fill="#f0f6fc" font-weight="600">115 %</text>
+<text x="846" y="369" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">48,251 / 55,495 queries/s</text>
+<text x="236" y="403" text-anchor="end" fill="#f0f6fc">Processor at rest, with Kubernetes</text>
+<path d="M250 390h326.0a4 4 0 0 1 4 4v8a4 4 0 0 1-4 4h-326.0z" fill="#3bcfc5"/>
+<text x="589.0" y="403" fill="#f0f6fc" font-weight="600">130 %</text>
+<text x="846" y="403" text-anchor="end" fill="#9198a1" style="font-variant-numeric:tabular-nums">25.9 / 19.9 %</text>
+</svg>
