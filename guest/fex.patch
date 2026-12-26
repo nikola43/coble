@@ -29,8 +29,13 @@ Containers:
   ended up in every image built for amd64.
 
 Speed:
-- Translation stops exploring branches after 40 instructions. Node starts in less than half the time,
-  gzip and gcc need a sixth less, and computing keeps its speed.
+- Translation stops exploring branches after 70 instructions, and wherever it meets code that is
+  translated already. The return to a call at such an end is now predicted like any other. Before, it
+  even spoilt the prediction for the calls around it.
+- The buffer for translations has its full size at once, and still takes memory only as it fills. A full
+  buffer is thrown away, which happened after 16 MB, and gcc started over in every file.
+  With both, Node starts and gcc compiles in half the time, Python starts a fifth faster, and long
+  computations keep their speed.
 - The 32-bit allocator unmaps a range with one call instead of one for each page, the 64-bit one
   marks pages a word at a time, and its lists no longer take a 2 MB page in every process.
 
@@ -153,10 +158,23 @@ index 1fb812a..10defc4 100644
      ldr(ARMEmitter::XReg::x3, STATE, offsetof(FEXCore::Core::CpuStateFrame, Pointers.SyscallHandlerFunc));
      mov(ARMEmitter::Size::i64Bit, ARMEmitter::Reg::r1, STATE.R());
 diff --git a/FEXCore/Source/Interface/Core/Frontend.cpp b/FEXCore/Source/Interface/Core/Frontend.cpp
-index 94e4ac5..9260f82 100644
+index 94e4ac5..e51d8ef 100644
 --- a/FEXCore/Source/Interface/Core/Frontend.cpp
 +++ b/FEXCore/Source/Interface/Core/Frontend.cpp
-@@ -1541,6 +1541,14 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
+@@ -1330,6 +1330,12 @@ void Decoder::AddBranchTarget(uint64_t Target) {
+     return;
+   }
+ 
++  // Translated already: leave for it.
++  if (auto Known = Thread->LookupCache->Shared; Known->FindBlock(Target, Known->AcquireReadLock())) {
++    VisitedBlocks.insert(Target);
++    return;
++  }
++
+   auto BlockSuccIt = std::lower_bound(BlockInfo.Blocks.begin(), BlockInfo.Blocks.end(), Target,
+                                       [](const auto& a, uint64_t Address) { return a.Entry < Address; });
+ 
+@@ -1541,6 +1547,14 @@ void Decoder::DetectDataMasks(uint64_t OpAddress, DecodedBlocks& Block) {
    }
  }
  
@@ -171,7 +189,7 @@ index 94e4ac5..9260f82 100644
  void Decoder::PruneInlinedBranchDataMasks() {
    for (auto& Block : BlockInfo.Blocks) {
      if (!Block.DataMasks.size()) {
-@@ -1632,14 +1640,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1632,14 +1646,10 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
          break;
        }
  
@@ -190,17 +208,17 @@ index 94e4ac5..9260f82 100644
        }
  
        LastFieldReadSize = 0;
-@@ -1756,6 +1760,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
+@@ -1756,6 +1766,9 @@ void Decoder::DecodeLoop(const uint8_t* _InstStream, uint64_t GuestSizePause) {
      CurrentBlockTargets.clear();
      EntryBlock = false;
  
 +    // Enough for a hot loop. What lies behind further branches is translated when it runs.
-+    FinalInstruction |= TotalInstructions >= 40;
++    FinalInstruction |= TotalInstructions >= 70;
 +
      if (Pausing && !BlocksToDecode.empty() && !FinalInstruction) {
        Paused = true;
        BlockResume = -1;
-@@ -1825,9 +1832,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
+@@ -1825,9 +1838,8 @@ void Decoder::SetupDecodeInstructionsAtEntry(FEXCore::Core::InternalThreadState*
    // Entry is a jump target
    BlocksToDecode = {PC};
  
@@ -224,6 +242,48 @@ index ade14bc..26085e7 100644
  
    // Check for the number of bytes that are able to be decoded as executable
    // Size: Returns Size if able to decode all bytes.
+diff --git a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+index ae3ed51..26522bd 100644
+--- a/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
++++ b/FEXCore/Source/Interface/Core/JIT/BranchOps.cpp
+@@ -171,6 +171,9 @@ DEF_OP(ExitFunction) {
+           PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+           (void)adr(TMP1, &l_CallReturn);
+           stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++        } else if (Op->CallReturnRIP) {
++          (void)adr(TMP1, &l_CallReturn);
++          stp<ARMEmitter::IndexType::PRE>(GetReg(Op->CallReturnAddress).X(), TMP1, REG_CALLRET_SP, -0x10);
+         } else {
+           stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+         }
+@@ -188,6 +191,9 @@ DEF_OP(ExitFunction) {
+ 
+       EmitLinkedBranch(NewRIP, Op->Hint == IR::BranchHint::Call, Op->PatchSiteAddress, Op->PatchSiteSize);
+       (void)Bind(&l_CallReturn);
++      if (Op->Hint == IR::BranchHint::Call && Op->CallReturnBlock.IsInvalid() && Op->CallReturnRIP) {
++        EmitLinkedBranch(Op->CallReturnRIP, false, 0, 0);
++      }
+ #ifdef ARCHITECTURE_arm64ec
+     }
+ #endif
+@@ -226,11 +232,17 @@ DEF_OP(ExitFunction) {
+         PendingCallReturnTargetLabel = &CallReturnTargets.try_emplace(Op->CallReturnBlock.ID()).first->second;
+         (void)adr(TMP1, &l_CallReturn);
+         stp<ARMEmitter::IndexType::PRE>(CallReturnAddressReg, TMP1, REG_CALLRET_SP, -0x10);
++      } else if (Op->CallReturnRIP) {
++        (void)adr(TMP1, &l_CallReturn);
++        stp<ARMEmitter::IndexType::PRE>(GetReg(Op->CallReturnAddress).X(), TMP1, REG_CALLRET_SP, -0x10);
+       } else {
+         stp<ARMEmitter::IndexType::PRE>(ARMEmitter::XReg::zr, ARMEmitter::XReg::zr, REG_CALLRET_SP, -0x10);
+       }
+       blr(TMP2);
+       (void)Bind(&l_CallReturn);
++      if (Op->CallReturnBlock.IsInvalid() && Op->CallReturnRIP) {
++        EmitLinkedBranch(Op->CallReturnRIP, false, 0, 0);
++      }
+     } else if (Op->Hint == IR::BranchHint::Return) {
+       ret(TMP2);
+     } else {
 diff --git a/FEXCore/Source/Interface/Core/JIT/JIT.cpp b/FEXCore/Source/Interface/Core/JIT/JIT.cpp
 index fa9c8c8..dd23250 100644
 --- a/FEXCore/Source/Interface/Core/JIT/JIT.cpp
@@ -323,6 +383,89 @@ index 391d485..d467ddf 100644
    // Appends a list of Block {Address} to CodePages [Start, Start + Length)
    // Returns true if new pages are marked as containing code
    bool AddBlockExecutableRange(FEXCore::Core::InternalThreadState* Thread, auto& Addresses, uint64_t Start, uint64_t Length) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+index 356fc3b..1d7df78 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.cpp
+@@ -498,7 +498,7 @@ void OpDispatchBuilder::CALLOp(OpcodeArgs) {
+         return CallReturnJumpTarget->second.BlockEntry;
+       }
+       return InvalidNode;
+-    }());
++    }(), NextRIP);
+   } else {
+     NeedsBlockEnd = true;
+   }
+@@ -522,7 +522,7 @@ void OpDispatchBuilder::CALLAbsoluteOp(OpcodeArgs) {
+       return CallReturnJumpTarget->second.BlockEntry;
+     }
+     return InvalidNode;
+-  }());
++  }(), 0, 0, NextRIP);
+ }
+ 
+ std::optional<CondClass> OpDispatchBuilder::DecodeNZCVCondition(uint8_t OP) {
+diff --git a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+index d3e523d..4bf8157 100644
+--- a/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
++++ b/FEXCore/Source/Interface/Core/OpcodeDispatcher.h
+@@ -205,9 +205,9 @@ public:
+     return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, InvalidNode, InvalidNode);
+   }
+   IRPair<IROp_ExitFunction> ExitFunction(Ref NewRIP, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
+-                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0) {
++                                         uint64_t PatchSiteAddress = 0, uint64_t PatchSiteSize = 0, uint64_t CallReturnRIP = 0) {
+     FlushRegisterCache();
+-    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize);
++    return _ExitFunction(GetOpSize(NewRIP), NewRIP, Hint, CallReturnAddress, CallReturnBlock, PatchSiteAddress, PatchSiteSize, CallReturnRIP);
+   }
+   IRPair<IROp_Break> Break(BreakDefinition Reason, Ref RelocatedPC = nullptr) {
+     FlushRegisterCache();
+@@ -1647,14 +1647,16 @@ private:
+     return _GetRelocatedPC(Op, Offset, false);
+   }
+ 
+-  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock) {
++  void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset, BranchHint Hint, Ref CallReturnAddress, Ref CallReturnBlock,
++                       uint64_t CallReturnRIP = 0) {
+     uint64_t PatchOffset = 0;
+     uint64_t PatchSize = 0;
+     if (Op->Src[0].IsLiteralPatchable() && Offset && Offset == (int64_t)Op->Src[0].Literal()) {
+       PatchOffset = Op->PC + Op->Src[0].Data.LiteralPatchable.FieldOffset;
+       PatchSize = Op->Src[0].Data.LiteralPatchable.Width;
+     }
+-    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize);
++    ExitFunction(_GetRelocatedPC(Op, Offset, true /* Inline */), Hint, CallReturnAddress, CallReturnBlock, PatchOffset, PatchSize,
++                 CallReturnRIP);
+   }
+ 
+   void ExitRelocatedPC(const FEXCore::X86Tables::DecodedOp& Op, int64_t Offset = 0) {
+diff --git a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+index eee5023..ed8075a 100644
+--- a/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
++++ b/FEXCore/Source/Interface/Core/SharedCodeBufferManager.cpp
+@@ -12,7 +12,7 @@
+ #endif
+ 
+ namespace FEXCore::CPU {
+-static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 16;
++static constexpr size_t INITIAL_CODE_SIZE = 1024 * 1024 * 128;
+ // We don't want to move above 128MB atm because that means we will have to encode longer jumps
+ static constexpr size_t MAX_CODE_SIZE = 1024 * 1024 * 128;
+ 
+diff --git a/FEXCore/Source/Interface/IR/IR.json b/FEXCore/Source/Interface/IR/IR.json
+index 4b79cf3..8ec56ed 100644
+--- a/FEXCore/Source/Interface/IR/IR.json
++++ b/FEXCore/Source/Interface/IR/IR.json
+@@ -313,7 +313,7 @@
+         "HasSideEffects": true,
+         "RAOverride": "2"
+       },
+-      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}": {
++      "ExitFunction OpSize:#Size, GPR:$NewRIP, BranchHint:$Hint, GPR:$CallReturnAddress, SSA:$CallReturnBlock, i64:$PatchSiteAddress{0}, i64:$PatchSiteSize{0}, i64:$CallReturnRIP{0}": {
+         "Desc": ["Exits the current JIT function with a target RIP - optionally patchable from guest bytes for caching"
+                 ],
+         "Inline": ["Any"],
 diff --git a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp b/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
 index b136ec5..2466e63 100644
 --- a/FEXCore/Source/Utils/Allocator/64BitAllocator.cpp
