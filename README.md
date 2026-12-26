@@ -17,9 +17,9 @@ container has stopped, it powers off again and uses no memory and no processor a
   <img src="docs/images/containers-light.png" alt="The Containers page of the app: a Compose project with five running services, next to it the processor, memory, network and disk use of one of them">
 </picture>
 
-| **0.5 s** | **290 MB** | **0** | **2×** |
+| **0.5 s** | **290 MB** | **0** | **1.5×** |
 |:---:|:---:|:---:|:---:|
-| from powered off to a Docker that answers | all of it together, freshly started, with one nginx | megabytes and percent, a minute after the last container | as fast as OrbStack at `docker run`, on the same Mac |
+| from powered off to a Docker that answers | all of it together, freshly started, with one nginx | megabytes and percent, a minute after the last container | as fast as OrbStack 2.3 at `docker compose up`, on the same Mac |
 
 - **One process.** The virtual machine, its network, the files of your Mac and the Docker socket are one
   Rust program. No helper tools, no admin password, no kernel extension, no account.
@@ -32,6 +32,10 @@ container has stopped, it powers off again and uses no memory and no processor a
 - **Images for amd64** run, too, faster than in OrbStack.
 
 ## Compared with OrbStack
+
+> **OrbStack 2.3.0 came out on 24 December and is much faster at starting containers than 2.2.5**, which the
+> numbers below are about. With 2.3.0, `docker run` takes about 0.14 s in both, and OrbStack is ahead at
+> `docker exec` and at deleting files on the Mac. A complete new comparison is on its way.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/benchmark-dark.svg">
@@ -88,11 +92,32 @@ This OrbStack had containers running and was not stopped for the test;
   <img src="docs/images/overview-light.png" alt="The Overview page: use of processor, memory, network and disk, every running container by memory, and what takes up space">
 </picture>
 
-| | |
-|:---:|:---:|
-| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png">  <img src="docs/images/logs-light.png" alt="Logs of a container"></picture><br>**Logs** that keep up with millions of lines | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/machine-dark.png">  <img src="docs/images/machine-light.png" alt="A terminal in a Debian machine"></picture><br>**Linux machines** with a terminal |
-| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kubernetes-dark.png">  <img src="docs/images/kubernetes-light.png" alt="Pods of the Kubernetes cluster"></picture><br>**Kubernetes:** pods and services | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.png">  <img src="docs/images/files-light.png" alt="Files in a volume"></picture><br>**Files** in volumes and containers |
-| <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/images-dark.png">  <img src="docs/images/images-light.png" alt="Layers of an image"></picture><br>**Images** and what is in their layers | <picture>  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">  <img src="docs/images/search-light.png" alt="The search over everything"></picture><br>**⌘K** finds and does everything |
+<table>
+<tr><td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/logs-dark.png">
+  <img src="docs/images/logs-light.png" alt="Logs of a container">
+</picture><br><b>Logs</b> that keep up with millions of lines</td>
+<td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/machine-dark.png">
+  <img src="docs/images/machine-light.png" alt="A terminal in a Debian machine">
+</picture><br><b>Linux machines</b> with a terminal</td></tr>
+<tr><td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/kubernetes-dark.png">
+  <img src="docs/images/kubernetes-light.png" alt="Pods of the Kubernetes cluster">
+</picture><br><b>Kubernetes:</b> pods and services</td>
+<td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/files-dark.png">
+  <img src="docs/images/files-light.png" alt="Files in a volume">
+</picture><br><b>Files</b> in volumes and containers</td></tr>
+<tr><td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/images-dark.png">
+  <img src="docs/images/images-light.png" alt="Layers of an image">
+</picture><br><b>Images</b> and what is in their layers</td>
+<td width="50%" align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/search-dark.png">
+  <img src="docs/images/search-light.png" alt="The search over everything">
+</picture><br><b>⌘K</b> finds and does everything</td></tr>
+</table>
 
 Every image and every machine has a flag of its own, made from its name, so you find it without reading.
 The app stays in the menu bar and uses less than 40 MB while its window is closed. Looking around in it
