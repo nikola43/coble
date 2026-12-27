@@ -43,6 +43,8 @@ const app = {
   },
   choose: (key, label) => view.choose?.(key, label),
   command,
+  /** What runs, in words: { text: "2 containers and 1 machine" }. */
+  count,
   /** What a page shows while there is no engine to ask. */
   asleep() {
     if (app.state === "starting") return el("div.empty", {}, spinner("Starting"), el("h2", {}, "Starting…"));

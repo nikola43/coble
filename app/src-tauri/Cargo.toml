@@ -16,7 +16,7 @@ libc = "0.2"
 # All three are in Tauri's tree already. For the few things that Tauri does not offer.
 objc2 = { version = "0.6", default-features = false }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSResponder", "NSWindow"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["NSString", "NSUserDefaults"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["NSGeometry", "NSString", "NSUserDefaults"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = { version = "2.13.0", default-features = false, features = ["wry", "compression", "custom-protocol", "tray-icon", "image-png", "macos-private-api"] }

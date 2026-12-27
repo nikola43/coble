@@ -10,6 +10,7 @@ use anyhow::{Result, bail};
 use std::{
     collections::{BTreeMap, HashMap, btree_map::Entry},
     ffi::{CString, c_char, c_void},
+    net::Ipv4Addr,
     ptr::null_mut,
 };
 
@@ -116,7 +117,7 @@ unsafe extern "C" {
 }
 
 struct Bonjour(*mut c_void);
-struct Record(*mut c_void);
+struct Record([*mut c_void; 2]);
 // SAFETY: both are handles of a library that locks for itself.
 unsafe impl Send for Bonjour {}
 unsafe impl Sync for Bonjour {}
@@ -142,33 +143,45 @@ impl Bonjour {
     fn add(&self, name: &str, address: [u8; 4]) -> Result<Record> {
         const UNIQUE: u32 = 0x20;
         const THIS_MAC_ONLY: u32 = u32::MAX;
-        let (name, mut record) = (CString::new(name)?, null_mut());
-        // SAFETY: the library copies the name and the address before it returns.
-        let error = unsafe {
-            DNSServiceRegisterRecord(
-                self.0,
-                &mut record,
-                UNIQUE,
-                THIS_MAC_ONLY,
-                name.as_ptr(),
-                1, // A
-                1, // IN
-                4,
-                address.as_ptr().cast(),
-                1,
-                registered,
-                null_mut(),
-            )
-        };
-        if error != 0 {
-            bail!("Bonjour does not take the name {name:?} ({error})");
+        const A: u16 = 1;
+        const AAAA: u16 = 28;
+        let name = CString::new(name)?;
+        // In a network with IPv6, macOS asks for such an address too, and waits five seconds for
+        // the answer. This is the same address: programs get to see only the first record.
+        let mapped = Ipv4Addr::from(address).to_ipv6_mapped().octets();
+        let mut record = Record([null_mut(); 2]);
+        let data = [(A, &address[..]), (AAAA, &mapped[..])];
+        for (handle, (kind, address)) in record.0.iter_mut().zip(data) {
+            // SAFETY: the library copies the name and the address before it returns.
+            let error = unsafe {
+                DNSServiceRegisterRecord(
+                    self.0,
+                    handle,
+                    UNIQUE,
+                    THIS_MAC_ONLY,
+                    name.as_ptr(),
+                    kind,
+                    1, // IN
+                    address.len() as u16,
+                    address.as_ptr().cast(),
+                    1,
+                    registered,
+                    null_mut(),
+                )
+            };
+            if error != 0 {
+                self.remove(&record);
+                bail!("Bonjour does not take the name {name:?} ({error})");
+            }
         }
-        Ok(Record(record))
+        Ok(record)
     }
 
     fn remove(&self, record: &Record) {
-        // SAFETY: a record of this connection that was not removed before.
-        unsafe { DNSServiceRemoveRecord(self.0, record.0, 0) };
+        for handle in record.0.iter().filter(|handle| !handle.is_null()) {
+            // SAFETY: a record of this connection that was not removed before.
+            unsafe { DNSServiceRemoveRecord(self.0, *handle, 0) };
+        }
     }
 }
 

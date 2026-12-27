@@ -123,7 +123,8 @@ on an M4 with 24 GB. These are its tests, with its numbers of files and its heal
 | amd64 against arm64, the same Python loop | **1.8×** as long | 2.4× | 2.3× | 2.2× | 2.1× to 11.6× | 2.2× |
 | The app on disk | **128 MB** | 561 MB | 2.1 GB | 702 MB | 210 MB | 543 MB |
 
-The article's Mac was a rented one with a network disk, which explains its slow writes.
+Apple's 0.38 s is only its API server; each container then starts a virtual machine of its own. The article's
+Mac was a rented one with a network disk, which explains its slow writes.
 This OrbStack was in use and not stopped, so there is no start time and no memory without Kubernetes for it.
 
 `bench/compare.py` repeats all of this on your Mac. The method and more about the results are in
@@ -280,8 +281,10 @@ process. For anything else that fails, try `"amd64": "qemu"`, which is about sev
 - No BTF and kprobes in the kernel: `bpftrace`, Cilium and Tetragon don't work.
 - If a program on the Mac replaces a **single mounted file** (most editors do when they save), the
   container gets "Stale file handle" until it restarts. Mount the folder instead.
-- `stat` in a container can be up to about 20 ms behind a change of the Mac, and up to a second
-  while a Mac program keeps the file open for writing. Opening the file is always exact.
+- A program that is already running can see a change of the Mac about 20 ms late with `stat`, or when
+  the Mac swaps a whole folder for another: longer while the Mac is very busy, and up to a second for
+  a file that a Mac program keeps open for writing. Apart from that, whoever opens a file gets what
+  is in it now, and a program that starts sees everything that happened before.
 - Folders on network drives work, but changes by other computers show up late and without events.
 - Containers share one Linux kernel, like on any Docker host. Don't run code in them that you would
   not run on a server together with your other containers.

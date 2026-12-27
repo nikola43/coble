@@ -43,8 +43,8 @@ diff --color -u -r a/arch/arm64/kernel/vdso/Makefile b/arch/arm64/kernel/vdso/Ma
  
  ifdef CONFIG_LD_ORPHAN_WARN
 diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
---- a/fs/fuse/dir.c	2026-12-23 04:54:26
-+++ b/fs/fuse/dir.c	2026-12-23 20:52:34
+--- a/fs/fuse/dir.c
++++ b/fs/fuse/dir.c
 @@ -9,6 +9,7 @@
  
  #include <linux/pagemap.h>
@@ -53,7 +53,207 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  #include <linux/fs_context.h>
  #include <linux/moduleparam.h>
  #include <linux/sched.h>
-@@ -627,6 +628,10 @@
+@@ -102,6 +103,11 @@
+ 		struct rb_node node;
+ 	};
+ 	struct dentry *dentry;
++	/* By asking for it. The host may have yet to report that it is new. */
++	bool found;
++	/* Those who watch the file know that the name is not its own any more. */
++	bool lost;
++	u64 learned;
+ };
+ 
+ static void __fuse_dentry_tree_del_node(struct fuse_dentry *fd,
+@@ -246,7 +252,12 @@
+ 
+ static inline void __fuse_dentry_settime(struct dentry *dentry, u64 time)
+ {
+-	((struct fuse_dentry *) dentry->d_fsdata)->time = time;
++	struct fuse_dentry *fd = dentry->d_fsdata;
++
++	/* Nothing is learned when a name is declared invalid. */
++	if (time)
++		fd->learned = get_jiffies_64();
++	fd->time = time;
+ }
+ 
+ static inline u64 fuse_dentry_time(const struct dentry *entry)
+@@ -296,7 +307,47 @@
+ 		return get_jiffies_64() + timespec64_to_jiffies(&ts);
+ 	} else
+ 		return 0;
++}
++
++/*
++ * The host reports its changes a little late. As long as it has some to report,
++ * what was learned before is asked again, so that a program that starts now
++ * sees all that happened before. This is when that began, plus 20 ms for
++ * answers that were on their way.
++ */
++static u64 fuse_doubted;
++
++/* The same after the host has lost count of its changes, but without an end. */
++static u64 fuse_uncounted;
++
++static bool fuse_fresh(u64 until, u64 learned)
++{
++	return until >= get_jiffies_64() &&
++	       learned >= max(READ_ONCE(fuse_doubted), READ_ONCE(fuse_uncounted));
++}
++
++static bool fuse_dentry_fresh(const struct dentry *entry)
++{
++	const struct fuse_dentry *fd = entry->d_fsdata;
++
++	return fuse_fresh(fd->time, fd->learned);
++}
++
++static u64 fuse_learned_from_now(void)
++{
++	return get_jiffies_64() + HZ / 50;
++}
++
++static int fuse_set_host_lag(const char *val, const struct kernel_param *kp)
++{
++	bool lag;
++	int err = kstrtobool(val, &lag);
++
++	if (!err)
++		WRITE_ONCE(fuse_doubted, lag ? fuse_learned_from_now() : 0);
++	return err;
+ }
++module_param_call(host_lag, fuse_set_host_lag, NULL, NULL, 0200);
+ 
+ /*
+  * Set dentry and possibly attribute timeouts from the lookup/mk*
+@@ -308,6 +359,52 @@
+ 		fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec));
+ }
+ 
++/*
++ * The answer to this request says that the name is right. That counts if what
++ * is known of the file is from the same answer, not from a newer one.
++ */
++void fuse_confirm_name(struct dentry *entry, struct fuse_entry_out *outarg,
++		       u64 attr_version)
++{
++	struct fuse_inode *fi = get_fuse_inode(d_inode(entry));
++
++	spin_lock_nested(&fi->lock, SINGLE_DEPTH_NESTING);
++	if (fi->answered_by == attr_version)
++		fuse_change_entry_timeout(entry, outarg);
++	spin_unlock(&fi->lock);
++}
++
++/*
++ * The same if the folder was not locked in the meantime, so that the host may
++ * have reported something about it (see fuse_outdate()).
++ */
++static void fuse_confirm_unlocked(struct inode *dir, struct dentry *entry,
++				  struct fuse_entry_out *outarg,
++				  u64 attr_version)
++{
++	struct fuse_inode *fi = get_fuse_inode(dir);
++
++	spin_lock(&fi->lock);
++	if (fi->attr_version <= attr_version)
++		fuse_confirm_name(entry, outarg, attr_version);
++	spin_unlock(&fi->lock);
++}
++
++void fuse_dentry_found(struct dentry *entry)
++{
++	((struct fuse_dentry *)entry->d_fsdata)->found = true;
++}
++
++/* On the host, the name now means another file, or none. */
++void fuse_name_lost(struct dentry *entry)
++{
++	struct fuse_dentry *fd = entry->d_fsdata;
++
++	if (get_fuse_conn_super(entry->d_sb)->caller_owns &&
++	    !xchg(&fd->lost, true))
++		fsnotify_inode(d_inode(entry), FS_DELETE_SELF);
++}
++
+ void fuse_invalidate_attr_mask(struct inode *inode, u32 mask)
+ {
+ 	set_mask_bits(&get_fuse_inode(inode)->inval_mask, 0, mask);
+@@ -405,7 +502,7 @@
+ 	inode = d_inode_rcu(entry);
+ 	if (inode && fuse_is_bad(inode))
+ 		goto invalid;
+-	else if (time_before64(fuse_dentry_time(entry), get_jiffies_64()) ||
++	else if (!fuse_dentry_fresh(entry) ||
+ 		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
+ 		struct fuse_entry_out outarg;
+ 		FUSE_ARGS(args);
+@@ -440,6 +537,7 @@
+ 			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
+ 				fuse_chan_queue_forget(fm->fc->chan, forget,
+ 						  outarg.nodeid, 1);
++				fuse_name_lost(entry);
+ 				goto invalid;
+ 			}
+ 			spin_lock(&fi->lock);
+@@ -449,6 +547,8 @@
+ 		kfree(forget);
+ 		if (ret == -ENOMEM || ret == -EINTR)
+ 			goto out;
++		if (ret == -ENOENT)
++			fuse_name_lost(entry);
+ 		if (ret || fuse_invalid_attr(&outarg.attr) ||
+ 		    fuse_stale_inode(inode, outarg.generation, &outarg.attr))
+ 			goto invalid;
+@@ -457,7 +557,7 @@
+ 		fuse_change_attributes(inode, &outarg.attr, NULL,
+ 				       ATTR_TIMEOUT(&outarg),
+ 				       attr_version);
+-		fuse_change_entry_timeout(entry, &outarg);
++		fuse_confirm_unlocked(dir, entry, &outarg, attr_version);
+ 	} else if (inode) {
+ 		fi = get_fuse_inode(inode);
+ 		if (flags & LOOKUP_RCU) {
+@@ -467,6 +567,7 @@
+ 			fuse_advise_use_readdirplus(dir);
+ 		}
+ 	}
++	current->found_name = entry;
+ 	ret = 1;
+ out:
+ 	return ret;
+@@ -560,12 +661,13 @@
+ }
+ 
+ int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name,
+-		     struct fuse_entry_out *outarg, struct inode **inode)
++		     struct fuse_entry_out *outarg, struct inode **inode,
++		     u64 attr_version)
+ {
+ 	struct fuse_mount *fm = get_fuse_mount_super(sb);
+ 	FUSE_ARGS(args);
+ 	struct fuse_forget_link *forget;
+-	u64 attr_version, evict_ctr;
++	u64 evict_ctr;
+ 	int err;
+ 
+ 	*inode = NULL;
+@@ -579,7 +681,6 @@
+ 	if (!forget)
+ 		goto out;
+ 
+-	attr_version = fuse_get_attr_version(fm->fc);
+ 	evict_ctr = fuse_get_evict_ctr(fm->fc);
+ 
+ 	fuse_lookup_init(&args, nodeid, name, outarg);
+@@ -622,16 +723,22 @@
+ 	int err, epoch;
+ 	bool outarg_valid = true;
+ 	bool locked;
++	u64 attr_version;
+ 
+ 	if (fuse_is_bad(dir))
  		return ERR_PTR(-EIO);
  
  	fc = get_fuse_conn_super(dir->i_sb);
@@ -64,7 +264,43 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	epoch = atomic_read(&fc->epoch);
  
  	locked = fuse_lock_inode(dir);
-@@ -911,7 +916,10 @@
++	attr_version = fuse_get_attr_version(fc);
+ 	err = fuse_lookup_name(dir->i_sb, get_node_id(dir), &entry->d_name,
+-			       &outarg, &inode);
++			       &outarg, &inode, attr_version);
+ 	fuse_unlock_inode(dir, locked);
+ 	if (err == -ENOENT) {
+ 		outarg_valid = false;
+@@ -646,6 +753,8 @@
+ 
+ 	/* Set before the dentry is visible, or a racing lookup invalidates it */
+ 	fuse_dentry_set_epoch(entry, epoch);
++	if (inode)
++		fuse_dentry_found(entry);
+ 	newent = d_splice_alias(inode, entry);
+ 	err = PTR_ERR(newent);
+ 	if (IS_ERR(newent))
+@@ -654,14 +763,18 @@
+ 	if (newent) {
+ 		entry = newent;
+ 		fuse_dentry_set_epoch(entry, epoch);
++		fuse_dentry_found(entry);
+ 	}
+-	if (outarg_valid)
++	if (inode)
++		fuse_confirm_name(entry, &outarg, attr_version);
++	else if (outarg_valid)
+ 		fuse_change_entry_timeout(entry, &outarg);
+ 	else
+ 		fuse_invalidate_entry_cache(entry);
+ 
+ 	if (inode)
+ 		fuse_advise_use_readdirplus(dir);
++	current->found_name = entry;
+ 	return newent;
+ 
+  out_iput:
+@@ -911,7 +1024,10 @@
  	}
  	kfree(forget);
  	fuse_dentry_set_epoch(entry, epoch);
@@ -76,7 +312,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	fuse_change_entry_timeout(entry, &outentry);
  	fuse_dir_changed(dir);
  	err = generic_file_open(inode, file);
-@@ -951,6 +959,19 @@
+@@ -951,6 +1067,19 @@
  	if (fuse_is_bad(dir))
  		return -EIO;
  
@@ -96,7 +332,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (d_in_lookup(entry)) {
  		struct dentry *res = fuse_lookup(dir, entry, 0);
  		if (res || d_really_is_positive(entry))
-@@ -1215,6 +1236,7 @@
+@@ -1215,6 +1344,7 @@
  static int fuse_unlink(struct inode *dir, struct dentry *entry)
  {
  	int err;
@@ -104,7 +340,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	struct fuse_mount *fm = get_fuse_mount(dir);
  	FUSE_ARGS(args);
  
-@@ -1227,7 +1249,9 @@
+@@ -1227,7 +1357,9 @@
  	fuse_set_zero_arg0(&args);
  	args.in_args[1].size = entry->d_name.len + 1;
  	args.in_args[1].value = entry->d_name.name;
@@ -114,7 +350,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (!err) {
  		fuse_dir_changed(dir);
  		fuse_entry_unlinked(entry);
-@@ -1265,6 +1289,7 @@
+@@ -1265,6 +1397,7 @@
  			      unsigned int flags, int opcode, size_t argsize)
  {
  	int err;
@@ -122,7 +358,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	struct fuse_rename2_in inarg;
  	struct fuse_mount *fm = get_fuse_mount(olddir);
  	FUSE_ARGS(args);
-@@ -1281,7 +1306,9 @@
+@@ -1281,7 +1414,9 @@
  	args.in_args[1].value = oldent->d_name.name;
  	args.in_args[2].size = newent->d_name.len + 1;
  	args.in_args[2].value = newent->d_name.name;
@@ -132,26 +368,57 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (!err) {
  		/* ctime changes */
  		fuse_update_ctime(d_inode(oldent));
-@@ -1593,9 +1620,68 @@
- 		}
- 	}
+@@ -1355,6 +1490,13 @@
  
+ 	if (fm->fc->no_link)
+ 		goto out;
++
++	/* The new name would stay with the wrong file. */
++	if (fm->fc->caller_owns && S_ISREG(inode->i_mode)) {
++		err = fuse_refresh(entry);
++		if (err)
++			return err;
++	}
+ 
+ 	memset(&inarg, 0, sizeof(inarg));
+ 	inarg.oldnodeid = get_node_id(inode);
+@@ -1567,7 +1709,7 @@
+ 	else if (request_mask & inval_mask & ~cache_mask)
+ 		sync = true;
+ 	else
+-		sync = time_before64(fi->i_time, get_jiffies_64());
++		sync = !fuse_fresh(fi->i_time, fi->learned);
+ 
+ 	if (sync) {
+ 		forget_all_cached_acls(inode);
+@@ -1591,11 +1733,88 @@
+ 			stat->btime = fi->i_btime;
+ 			stat->result_mask |= STATX_BTIME;
+ 		}
++	}
++
 +	if (!err && stat && fc->caller_owns) {
 +		stat->uid = current_fsuid();
 +		stat->gid = current_fsgid();
 +	}
- 	return err;
- }
- 
-+/* Whoever changed a file on the host may have moved it as well. */
++	return err;
++}
++
++/*
++ * Whoever changed a file on the host may have moved it as well. Needs fi->lock,
++ * before the new times are set.
++ */
 +void fuse_doubt_names(struct inode *inode)
 +{
 +	struct dentry *entry;
 +
++	get_fuse_inode(inode)->answered_by = 0;
 +	spin_lock(&inode->i_lock);
 +	for_each_alias(entry, inode)
 +		__fuse_dentry_settime(entry, 0);
 +	spin_unlock(&inode->i_lock);
++	/* Whoever sees the new times sees this too, see fuse_opened(). */
++	smp_wmb();
 +}
 +
 +/*
@@ -164,30 +431,42 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	struct name_snapshot name;
 +	struct dentry *parent;
 +	struct inode *inode;
++	u64 attr_version;
 +	int err;
 +
++	/*
++	 * If this task came here by the name, someone has found out since then that
++	 * it belongs to another file. An open file or a mount also lead here, so ask
++	 * for another lookup only once.
++	 */
++	if (d_unhashed(entry) && current->found_name == entry) {
++		current->found_name = NULL;
++		return -ESTALE;
+ 	}
 +	if (d_unhashed(entry) || IS_ROOT(entry) ||
-+	    time_after_eq64(fuse_dentry_time(entry), get_jiffies_64()))
++	    fuse_dentry_fresh(entry))
 +		return 0;
-+
+ 
 +	parent = dget_parent(entry);
 +	take_dentry_name_snapshot(&name, entry);
++	attr_version = fuse_get_attr_version(get_fuse_conn_super(entry->d_sb));
 +	err = fuse_lookup_name(entry->d_sb, get_node_id(d_inode(parent)),
-+			       &name.name, &outarg, &inode);
++			       &name.name, &outarg, &inode, attr_version);
 +	release_dentry_name_snapshot(&name);
-+	dput(parent);
-+	if (err && err != -ENOENT)
-+		return err;
 +	if (inode)
 +		iput(inode);
-+	if (inode == d_inode(entry)) {
-+		fuse_change_entry_timeout(entry, &outarg);
-+		return 0;
++	if (err == -ENOENT || (!err && inode != d_inode(entry))) {
++		fuse_name_lost(entry);
++		d_invalidate(entry);
++		err = -ESTALE;
++	} else if (!err) {
++		fuse_confirm_unlocked(d_inode(parent), entry, &outarg,
++				      attr_version);
 +	}
-+	d_invalidate(entry);
-+	return -ESTALE;
-+}
-+
++	dput(parent);
+ 	return err;
+ }
+ 
 +/*
 + * Makes sure that this is still the file of that name, and that its attributes
 + * and cached pages are up to date.
@@ -201,7 +480,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask)
  {
  	return fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
-@@ -1753,6 +1839,24 @@
+@@ -1753,6 +1972,24 @@
  	return fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
  }
  
@@ -226,10 +505,11 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  /*
   * Check permission.  The two basic access models of FUSE are:
   *
-@@ -1779,6 +1883,15 @@
+@@ -1778,6 +2015,15 @@
+ 
  	if (!fuse_allow_current_process(fc))
  		return -EACCES;
- 
++
 +	if (fc->caller_owns) {
 +		err = fuse_owner_permission(inode, mask);
 +		/* Only a refusal is worth asking for the current mode. */
@@ -238,23 +518,30 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +			      fuse_owner_permission(inode, mask);
 +		return err;
 +	}
-+
+ 
  	/*
  	 * If attributes are needed, refresh them before proceeding
- 	 */
-@@ -1962,11 +2075,94 @@
+@@ -1788,7 +2034,7 @@
+ 		u32 perm_mask = STATX_MODE | STATX_UID | STATX_GID;
+ 
+ 		if (perm_mask & READ_ONCE(fi->inval_mask) ||
+-		    time_before64(fi->i_time, get_jiffies_64())) {
++		    !fuse_fresh(fi->i_time, fi->learned)) {
+ 			refreshed = true;
+ 
+ 			err = fuse_perm_getattr(inode, mask);
+@@ -1962,10 +2208,111 @@
  	return err;
  }
  
 +static void fuse_host_change_notify(struct inode *dir, struct dentry *entry,
 +				    struct inode *was, u32 mask)
 +{
++	struct fuse_dentry *fd = entry->d_fsdata;
 +	struct inode *now = d_inode(entry);
 +	u32 isdir = S_ISDIR((now ?: was ?: dir)->i_mode) && (now || was) ?
 +		    FS_ISDIR : 0;
 +
-+	if (was && was != now)
-+		fsnotify_inode(was, FS_DELETE_SELF);
 +	if (!now) {
 +		if (was || (mask & FS_DELETE))
 +			fsnotify_name(FS_DELETE | isdir, was ?: dir,
@@ -262,9 +549,16 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +				      &entry->d_name, 0);
 +		return;
 +	}
-+	if (was != now && (was || (mask & FS_CREATE)))
++	/*
++	 * The host repeats FS_CREATE with later changes, and can report others
++	 * before it. It counts if nobody here has heard of the name.
++	 */
++	if (was != now ? was || (mask & FS_CREATE) :
++			 fd->found && (mask & FS_CREATE)) {
++		fd->found = false;
 +		fsnotify_dirent(dir, entry,
 +				(was ? FS_MOVED_TO : FS_CREATE) | isdir);
++	}
 +	if ((mask & FS_MODIFY) && !isdir) {
 +		fsnotify_dentry(entry, FS_MODIFY);
 +		fsnotify_dentry(entry, FS_CLOSE_WRITE);
@@ -273,9 +567,22 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	}
 +}
 +
++/* Forgets the attributes, and outdates the answers that are still on their way. */
++void fuse_outdate(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++
++	spin_lock(&fi->lock);
++	fi->attr_version = atomic64_inc_return(&get_fuse_conn(inode)->attr_version);
++	if (S_ISREG(inode->i_mode))
++		fuse_doubt_names(inode);
++	spin_unlock(&fi->lock);
++	fuse_invalidate_attr(inode);
++}
++
 +static long fuse_host_change(struct file *file, const void __user *arg)
 +{
-+	struct dentry *entry, *parent = file->f_path.dentry;
++	struct dentry *entry, *old, *parent = file->f_path.dentry;
 +	struct inode *was = NULL, *dir = d_inode(parent);
 +	struct fuse_conn *fc = get_fuse_conn(dir);
 +	struct fuse_host_change change;
@@ -289,28 +596,22 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +		return -EFAULT;
 +	name = QSTR_LEN(change.name, strnlen(change.name, NAME_MAX));
 +	if (!name.len) {
-+		atomic_inc(&fc->epoch);
++		WRITE_ONCE(fuse_uncounted, fuse_learned_from_now());
 +		return 0;
 +	}
 +
 +	inode_lock_nested(dir, I_MUTEX_PARENT);
++	fuse_outdate(dir);
 +	fuse_dir_changed(dir);
-+	entry = try_lookup_noperm(&name, parent);
-+	if (!IS_ERR_OR_NULL(entry)) {
-+		if (d_really_is_positive(entry))
-+			was = igrab(d_inode(entry));
-+		fuse_invalidate_entry_cache(entry);
-+		dput(entry);
++	old = try_lookup_noperm(&name, parent);
++	if (!IS_ERR_OR_NULL(old)) {
++		if (d_really_is_positive(old))
++			was = igrab(d_inode(old));
++		fuse_invalidate_entry_cache(old);
 +	}
 +	inode_unlock(dir);
 +	if (was) {
-+		struct fuse_inode *fi = get_fuse_inode(was);
-+
-+		/* Outdates the replies that are still on their way. */
-+		spin_lock(&fi->lock);
-+		fi->attr_version = atomic64_inc_return(&fc->attr_version);
-+		spin_unlock(&fi->lock);
-+		fuse_invalidate_attr(was);
++		fuse_outdate(was);
 +		if (S_ISREG(was->i_mode) && change.mask & FS_MODIFY)
 +			invalidate_inode_pages2(was->i_mapping);
 +	}
@@ -318,10 +619,15 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	if (fsnotify_sb_has_watchers(dir->i_sb)) {
 +		entry = lookup_noperm_unlocked(&name, parent);
 +		if (!IS_ERR(entry)) {
++			if (was && was != d_inode(entry))
++				fuse_name_lost(old);
 +			fuse_host_change_notify(dir, entry, was, change.mask);
 +			dput(entry);
 +		}
 +	}
++	/* Kept until here, so that the lookup knows what the name meant. */
++	if (!IS_ERR_OR_NULL(old))
++		dput(old);
 +	iput(was);
 +	return 0;
 +}
@@ -330,56 +636,106 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  			    unsigned long arg)
  {
  	struct fuse_conn *fc = get_fuse_conn(file->f_mapping->host);
- 
++
 +	if (cmd == FUSE_IOC_HOST_CHANGE)
 +		return fuse_host_change(file, (void __user *)arg);
-+
+ 
  	/* FUSE_IOCTL_DIR only supported for API version >= 7.18 */
  	if (fc->minor < 18)
- 		return -ENOTTY;
-@@ -2299,6 +2495,11 @@
+@@ -2163,6 +2510,7 @@
+ 	int err;
+ 	bool trust_local_cmtime = is_wb;
+ 	bool fault_blocked = false;
++	bool news;
+ 	u64 attr_version;
+ 
+ 	if (!fc->default_permissions)
+@@ -2230,6 +2578,22 @@
+ 		struct fuse_file *ff = file->private_data;
+ 		inarg.valid |= FATTR_FH;
+ 		inarg.fh = ff->fh;
++	}
++
++	/* Whoever changed it on the host may have given its name to another. */
++	if (fc->caller_owns && S_ISREG(inode->i_mode) && !is_wb &&
++	    !(attr->ia_valid & (ATTR_FILE | ATTR_ITSELF))) {
++		struct timespec64 ctime = inode_get_ctime(inode);
++
++		/* Whoever brought this ctime has put the name in doubt before. */
++		smp_rmb(); /* Pairs with fuse_doubt_names(). */
++		if (!fuse_dentry_fresh(dentry)) {
++			err = -ESTALE;
++			goto error;
++		}
++		inarg.valid |= FATTR_IF_CTIME;
++		inarg.ctime = ctime.tv_sec;
++		inarg.ctimensec = ctime.tv_nsec;
+ 	}
+ 
+ 	/* Kill suid/sgid for non-directory chown unconditionally */
+@@ -2281,6 +2645,11 @@
+ 		outarg.attr_valid = outarg.attr_valid_nsec = 0;
+ 	}
+ 
++	/* Else the new times would hide a change that someone else made. */
++	news = fc->caller_owns && S_ISREG(inode->i_mode) &&
++	       !(outarg.attr.flags & FUSE_ATTR_OWN);
++	if (news && !(inarg.valid & FATTR_IF_CTIME))
++		fuse_doubt_names(inode);
+ 	fuse_change_attributes_common(inode, &outarg.attr, NULL,
+ 				      ATTR_TIMEOUT(&outarg),
+ 				      fuse_get_cache_mask(inode), 0);
+@@ -2299,6 +2668,9 @@
  	 * Only call invalidate_inode_pages2() after removing
  	 * FUSE_NOWRITE, otherwise fuse_launder_folio() would deadlock.
  	 */
-+	/* Else the new times would hide a change that someone else made. */
-+	if (fc->caller_owns && S_ISREG(inode->i_mode) &&
-+	    !(outarg.attr.flags & FUSE_ATTR_OWN))
++	if (news)
 +		invalidate_inode_pages2(mapping);
 +
  	if ((is_truncate || !is_wb) &&
  	    S_ISREG(inode->i_mode) && oldsize != outarg.attr.size) {
  		if (outarg.attr.size > oldsize)
-@@ -2340,6 +2541,27 @@
- 
+@@ -2341,6 +2713,21 @@
  	if (!fuse_allow_current_process(get_fuse_conn(inode)))
  		return -EACCES;
-+
+ 
 +	if (fc->caller_owns) {
 +		struct fuse_inode *fi = get_fuse_inode(inode);
 +
-+		/* tar and cp -p also set the mode that a file already has. */
-+		if (!((attr->ia_mode ^ fi->orig_i_mode) & S_IALLUGO) &&
++		/* tar and cp -p also set the mode that an open file already has. */
++		if (attr->ia_valid & ATTR_ITSELF &&
++		    !((attr->ia_mode ^ fi->orig_i_mode) & S_IALLUGO) &&
 +		    !(READ_ONCE(fi->inval_mask) & STATX_MODE) &&
-+		    time_after_eq64(fi->i_time, get_jiffies_64()))
++		    fuse_fresh(fi->i_time, fi->learned))
 +			attr->ia_valid &= ~ATTR_MODE;
 +		if (!(attr->ia_valid &
 +		      (ATTR_MODE | ATTR_SIZE | ATTR_ATIME | ATTR_MTIME)))
 +			return 0;
 +		attr->ia_valid &= ~(ATTR_UID | ATTR_GID);
-+
-+		/* Nobody could undo it if this cut off the wrong file. */
-+		if (attr->ia_valid & ATTR_SIZE && !file) {
-+			ret = fuse_refresh(entry);
-+			if (ret)
-+				return ret;
-+		}
 +	}
- 
++
  	if (attr->ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID)) {
  		attr->ia_valid &= ~(ATTR_KILL_SUID | ATTR_KILL_SGID |
+ 				    ATTR_MODE);
+@@ -2375,6 +2762,15 @@
+ 		return 0;
+ 
+ 	ret = fuse_do_setattr(idmap, entry, attr, file);
++	/* Someone else changed the file. Is it still the one of this name? */
++	if (ret == -ESTALE && fc->caller_owns &&
++	    !(attr->ia_valid & (ATTR_FILE | ATTR_ITSELF))) {
++		ret = fuse_refresh(entry);
++		if (!ret) {
++			attr->ia_valid |= ATTR_ITSELF;
++			ret = fuse_do_setattr(idmap, entry, attr, file);
++		}
++	}
+ 	if (!ret) {
+ 		/*
+ 		 * If filesystem supports acls it may have updated acl xattrs in
 diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
---- a/fs/fuse/file.c	2026-12-23 04:54:26
-+++ b/fs/fuse/file.c	2026-12-23 20:52:34
+--- a/fs/fuse/file.c
++++ b/fs/fuse/file.c
 @@ -109,7 +109,9 @@
  
  		if (!args) {
@@ -391,10 +747,12 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  			fuse_release_end(args, 0);
  		} else if (sync) {
  			fuse_simple_request(ff->fm, args);
-@@ -130,6 +132,99 @@
+@@ -128,8 +130,115 @@
+ 		}
+ 		kfree(ff);
  	}
- }
- 
++}
++
 +/* The server sends the same of the file that it opened. Any change renews it. */
 +static u32 fuse_ctime_hash(struct inode *inode)
 +{
@@ -402,6 +760,17 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +
 +	return ((u32)ctime.tv_nsec * 31 + (u32)ctime.tv_sec * 1021) &
 +	       (~0U >> FUSE_OPEN_HASH_SHIFT);
++}
++
++/* Compares the file as the host has opened it with what is known of it. */
++static void fuse_opened(struct inode *inode, u32 open_flags)
++{
++	if (open_flags >> FUSE_OPEN_HASH_SHIFT == fuse_ctime_hash(inode))
++		smp_rmb(); /* Pairs with fuse_doubt_names(). */
++	else if (open_flags & FUSE_OPEN_OWN)
++		fuse_invalidate_attr(inode);
++	else
++		fuse_outdate(inode);
 +}
 +
 +static bool fuse_all_cached(struct inode *inode)
@@ -418,6 +787,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +
 +	if (fuse_send_open(ff->fm, ff->nodeid, O_RDONLY, FUSE_OPEN, &out))
 +		return;
++	fuse_opened(ff->local, out.open_flags);
 +	if (!(out.open_flags & FOPEN_KEEP_CACHE))
 +		invalidate_inode_pages2(ff->local->i_mapping);
 +	WRITE_ONCE(ff->fh, out.fh);
@@ -444,7 +814,9 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +
 +	atomic_inc(&fi->local_opens);
 +	err = fuse_refresh(file->f_path.dentry);
-+	if (err || !fuse_all_cached(inode))
++	/* The attributes are invalid if the answer may be out of date. */
++	if (err || !fuse_all_cached(inode) ||
++	    READ_ONCE(fi->inval_mask) & STATX_BASIC_STATS)
 +		goto no;
 +	ff = fuse_file_alloc(fm, true);
 +	if (!ff)
@@ -463,8 +835,8 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +no:
 +	atomic_dec(&fi->local_opens);
 +	return err;
-+}
-+
+ }
+ 
 +/*
 + * The server keeps a file that it has open usable when its last name goes. Make
 + * sure that it has this one open if someone here does.
@@ -491,7 +863,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
  				 unsigned int open_flags, bool isdir)
  {
-@@ -265,6 +360,17 @@
+@@ -265,6 +374,17 @@
  	if (err)
  		return err;
  
@@ -509,19 +881,14 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	if (is_wb_truncate || dax_truncate)
  		inode_lock(inode);
  
-@@ -281,7 +387,19 @@
+@@ -281,7 +401,14 @@
  	err = fuse_do_open(fm, get_node_id(inode), file, false);
  	if (!err) {
  		ff = file->private_data;
 -		err = fuse_finish_open(inode, file);
 +		if (fc->caller_owns) {
-+			if (ff->open_flags >> FUSE_OPEN_HASH_SHIFT !=
-+			    fuse_ctime_hash(inode)) {
-+				fuse_invalidate_attr(inode);
-+				if (!(ff->open_flags & FOPEN_KEEP_CACHE))
-+					fuse_doubt_names(inode);
-+			}
-+			ff->open_flags &= (1U << FUSE_OPEN_HASH_SHIFT) - 1;
++			fuse_opened(inode, ff->open_flags);
++			ff->open_flags &= FUSE_OPEN_OWN - 1;
 +			err = fuse_check_name(file->f_path.dentry);
 +			if (err)
 +				invalidate_inode_pages2(inode->i_mapping);
@@ -530,7 +897,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  		if (err)
  			fuse_sync_release(fi, ff, file->f_flags);
  		else if (is_truncate)
-@@ -385,7 +503,8 @@
+@@ -385,7 +512,8 @@
  	 * before commencing with fs shutdown doesn't work if submounts are
  	 * used.
  	 */
@@ -540,7 +907,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  void fuse_release_common(struct file *file, bool isdir)
-@@ -397,7 +516,13 @@
+@@ -397,7 +525,13 @@
  static int fuse_release(struct inode *inode, struct file *file)
  {
  	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -554,7 +921,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	/*
  	 * Dirty pages might remain despite write_inode_now() call from
  	 * fuse_flush() due to writes racing with the close.
-@@ -1124,13 +1249,21 @@
+@@ -1124,13 +1258,21 @@
  		.read_ctx = &data
  	};
  
@@ -577,7 +944,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
-@@ -1261,6 +1394,18 @@
+@@ -1261,6 +1403,18 @@
  	if (!err && ia->write.out.size > count)
  		err = -EIO;
  
@@ -596,7 +963,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	for (i = 0; i < ap->num_folios; i++) {
  		struct folio *folio = ap->folios[i];
  
-@@ -1901,6 +2046,7 @@
+@@ -1901,6 +2055,7 @@
  				unsigned int flags)
  {
  	struct fuse_file *ff = in->private_data;
@@ -604,7 +971,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  
  	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
  
-@@ -1908,8 +2054,10 @@
+@@ -1908,8 +2063,10 @@
  		return copy_splice_read(in, ppos, pipe, len, flags);
  	else if (fuse_file_passthrough(ff))
  		return fuse_passthrough_splice_read(in, ppos, pipe, len, flags);
@@ -617,7 +984,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  static ssize_t fuse_splice_write(struct pipe_inode_info *pipe, struct file *out,
-@@ -3159,6 +3307,7 @@
+@@ -3159,6 +3316,7 @@
  	INIT_LIST_HEAD(&fi->queued_writes);
  	fi->writectr = 0;
  	fi->iocachectr = 0;
@@ -626,9 +993,25 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	init_waitqueue_head(&fi->direct_io_waitq);
  
 diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
---- a/fs/fuse/fuse_i.h	2026-12-23 04:54:26
-+++ b/fs/fuse/fuse_i.h	2026-12-23 20:52:34
-@@ -165,6 +165,9 @@
+--- a/fs/fuse/fuse_i.h
++++ b/fs/fuse/fuse_i.h
+@@ -118,6 +118,15 @@
+ 	/** @i_time: Time in jiffies until the file attributes are valid */
+ 	u64 i_time;
+ 
++	/** @learned: When the host told them, in jiffies */
++	u64 learned;
++
++	/**
++	 * @answered_by: Version of the request whose answer they are from, or 0
++	 * if someone else has changed the file since then
++	 */
++	u64 answered_by;
++
+ 	/** @inval_mask: Which attributes are invalid */
+ 	u32 inval_mask;
+ 
+@@ -165,6 +174,9 @@
  
  			/** @direct_io_waitq: waitq for direct-io completion */
  			wait_queue_head_t direct_io_waitq;
@@ -638,7 +1021,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  		};
  
  		/** @rdc: readdir cache (directory only) */
-@@ -322,6 +325,12 @@
+@@ -322,6 +334,12 @@
  
  	/** @flock: Has flock been performed on this file? */
  	bool flock:1;
@@ -651,7 +1034,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  };
  
  struct fuse_release_args {
-@@ -414,6 +423,20 @@
+@@ -414,6 +432,25 @@
   * is destroyed, when the client device is closed and the last
   * fuse_mount is destroyed.
   */
@@ -660,8 +1043,13 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
 +/* In fuse_attr.flags: nobody else changed the file since this client knew it */
 +#define FUSE_ATTR_OWN	(1U << 30)
 +
-+/* The upper bits of fuse_open_out.open_flags: fuse_ctime_hash() of the opened file */
-+#define FUSE_OPEN_HASH_SHIFT	8
++/* Set the attributes only if nobody else changed the file since it had this ctime */
++#define FATTR_IF_CTIME	(1U << 30)
++
++/* The upper bits of fuse_open_out.open_flags: fuse_ctime_hash() of the opened file,
++ * and whether it got that ctime from this client */
++#define FUSE_OPEN_HASH_SHIFT	9
++#define FUSE_OPEN_OWN		(1U << 8)
 +
 +struct fuse_host_change {
 +	__u32	mask;	/* FS_CREATE, FS_DELETE, FS_MODIFY, FS_ATTRIB, as inotify */
@@ -672,25 +1060,59 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  struct fuse_conn {
  	/**
  	 * @lock: Lock protecting:
-@@ -643,6 +666,13 @@
+@@ -641,6 +678,13 @@
+ 	 * or not?
+ 	 */
  	unsigned default_permissions:1;
- 
- 	/**
++
++	/**
 +	 * @caller_owns: Files have no owner of their own: whoever looks at
 +	 * one owns it, so only the owner's mode bits count and chown does
 +	 * nothing
 +	 */
 +	unsigned caller_owns:1;
-+
-+	/**
+ 
+ 	/**
  	 * @allow_other: Allow other than the mounter user to access the
- 	 * filesystem ?
- 	 */
-@@ -1122,6 +1152,11 @@
+@@ -834,9 +878,10 @@
+ 	return !nodeid || nodeid == FUSE_ROOT_ID;
+ }
+ 
++/* For a new request. No other one has the same, see fuse_confirm_name(). */
+ static inline u64 fuse_get_attr_version(struct fuse_conn *fc)
+ {
+-	return atomic64_read(&fc->attr_version);
++	return atomic64_inc_return(&fc->attr_version);
+ }
+ 
+ static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)
+@@ -913,7 +958,8 @@
+ 			u64 evict_ctr);
+ 
+ int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name,
+-		     struct fuse_entry_out *outarg, struct inode **inode);
++		     struct fuse_entry_out *outarg, struct inode **inode,
++		     u64 attr_version);
+ 
+ /*
+  * Initialize READ or READDIR request
+@@ -1053,6 +1099,8 @@
+ 	fuse_time_to_jiffies((o)->attr_valid, (o)->attr_valid_nsec)
+ 
+ void fuse_change_entry_timeout(struct dentry *entry, struct fuse_entry_out *o);
++void fuse_dentry_found(struct dentry *entry);
++void fuse_name_lost(struct dentry *entry);
+ 
+ void fuse_dentry_set_epoch(struct dentry *dentry, u64 epoch);
+ 
+@@ -1122,6 +1170,14 @@
  void fuse_update_ctime(struct inode *inode);
  
  int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask);
 +void fuse_doubt_names(struct inode *inode);
++void fuse_confirm_name(struct dentry *entry, struct fuse_entry_out *outarg,
++		       u64 attr_version);
++void fuse_outdate(struct inode *inode);
 +int fuse_check_name(struct dentry *entry);
 +int fuse_refresh(struct dentry *entry);
 +struct fuse_file *fuse_open_before_unlink(struct dentry *entry);
@@ -699,47 +1121,95 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  void fuse_flush_writepages(struct inode *inode);
  
 diff --color -u -r a/fs/fuse/inode.c b/fs/fuse/inode.c
---- a/fs/fuse/inode.c	2026-12-23 10:52:06
-+++ b/fs/fuse/inode.c	2026-12-23 20:52:34
-@@ -319,7 +319,7 @@
- 	struct fuse_inode *fi = get_fuse_inode(inode);
+--- a/fs/fuse/inode.c
++++ b/fs/fuse/inode.c
+@@ -233,6 +233,7 @@
+ 
+ 	fi->attr_version = atomic64_inc_return(&fc->attr_version);
+ 	fi->i_time = attr_valid;
++	fi->learned = get_jiffies_64();
+ 
+ 	inode->i_ino     = fuse_squash_ino(attr->ino);
+ 	inode->i_mode    = (inode->i_mode & S_IFMT) | (attr->mode & 07777);
+@@ -320,6 +321,7 @@
  	u32 cache_mask;
  	loff_t oldsize;
--	struct timespec64 old_mtime;
-+	struct timespec64 old_mtime, old_ctime;
+ 	struct timespec64 old_mtime;
++	bool old, news;
  
  	spin_lock(&fi->lock);
  	/*
-@@ -347,6 +347,7 @@
+@@ -340,8 +342,25 @@
+ 		attr->ctimensec = inode_get_ctime_nsec(inode);
  	}
  
+-	if ((attr_version != 0 && fi->attr_version > attr_version) ||
+-	    test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state)) {
++	old = (attr_version != 0 && fi->attr_version > attr_version) ||
++	      test_bit(FUSE_I_SIZE_UNSTABLE, &fi->state);
++	/*
++	 * Someone else changed the file, and may have moved it as well. Programs
++	 * can set the mtime, but not the ctime.
++	 */
++	news = fc->caller_owns && !cache_mask && S_ISREG(inode->i_mode) &&
++	       !(attr->flags & FUSE_ATTR_OWN) &&
++	       (attr->size != i_size_read(inode) ||
++		attr->mtime != inode_get_mtime_sec(inode) ||
++		attr->mtimensec != inode_get_mtime_nsec(inode) ||
++		attr->ctime != inode_get_ctime_sec(inode) ||
++		attr->ctimensec != inode_get_ctime_nsec(inode));
++	if (news)
++		fuse_doubt_names(inode);
++	if (old) {
++		/* One of the two answers is from before the change. Which one? */
++		if (news)
++			fuse_invalidate_attr(inode);
+ 		spin_unlock(&fi->lock);
+ 		return;
+ 	}
+@@ -349,6 +368,7 @@
  	old_mtime = inode_get_mtime(inode);
-+	old_ctime = inode_get_ctime(inode);
  	fuse_change_attributes_common(inode, attr, sx, attr_valid, cache_mask,
  				      evict_ctr);
++	fi->answered_by = attr_version;
  
-@@ -379,7 +380,21 @@
- 			 */
- 			if (!timespec64_equal(&old_mtime, &new_mtime))
+ 	oldsize = inode->i_size;
+ 	/*
+@@ -361,13 +381,13 @@
+ 	spin_unlock(&fi->lock);
+ 
+ 	if (!cache_mask && S_ISREG(inode->i_mode)) {
+-		bool inval = false;
++		bool inval = news;
+ 
+ 		if (oldsize != attr->size) {
+ 			truncate_pagecache(inode, attr->size);
+ 			if (!fc->explicit_inval_data)
  				inval = true;
-+
-+			/* Programs can set the mtime, but not the ctime. */
-+			if (fc->caller_owns) {
-+				struct timespec64 new_ctime = {
-+					.tv_sec = attr->ctime,
-+					.tv_nsec = attr->ctimensec,
-+				};
-+
-+				inval = !(attr->flags & FUSE_ATTR_OWN) &&
-+					(inval || !timespec64_equal(&old_ctime,
-+								    &new_ctime));
-+			}
- 		}
-+		if (inval && fc->caller_owns)
-+			fuse_doubt_names(inode);
+-		} else if (fc->auto_inval_data) {
++		} else if (fc->auto_inval_data && !fc->caller_owns) {
+ 			struct timespec64 new_mtime = {
+ 				.tv_sec = attr->mtime,
+ 				.tv_nsec = attr->mtimensec,
+@@ -1070,7 +1090,7 @@
+ 			goto out_err;
  
- 		if (inval)
- 			invalidate_inode_pages2(inode->i_mapping);
+ 		err = fuse_lookup_name(sb, handle->nodeid, &QSTR("."), &outarg,
+-				       &inode);
++				       &inode, fuse_get_attr_version(fc));
+ 		if (err && err != -ENOENT)
+ 			goto out_err;
+ 		if (err || !inode) {
+@@ -1171,7 +1191,8 @@
+ 		return ERR_PTR(-ESTALE);
+ 
+ 	err = fuse_lookup_name(child_inode->i_sb, get_node_id(child_inode),
+-			       &dotdot_name, &outarg, &inode);
++			       &dotdot_name, &outarg, &inode,
++			       fuse_get_attr_version(fc));
+ 	if (err) {
+ 		if (err == -ENOENT)
+ 			return ERR_PTR(-ESTALE);
 diff --color -u -r a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
 --- a/fs/fuse/virtio_fs.c	2026-12-23 04:54:26
 +++ b/fs/fuse/virtio_fs.c	2026-12-23 20:52:34
@@ -853,16 +1323,197 @@ diff --color -u -r a/fs/fuse/virtio_fs.c b/fs/fuse/virtio_fs.c
  	fc->sync_fs = true;
  	fc->use_pages_for_kvec_io = true;
  
+diff --color -u -r a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -208,8 +208,10 @@
+ 	if (!d_in_lookup(dentry)) {
+ 		struct fuse_inode *fi;
+ 		inode = d_inode(dentry);
+-		if (inode && get_node_id(inode) != o->nodeid)
++		if (inode && get_node_id(inode) != o->nodeid) {
++			fuse_name_lost(dentry);
+ 			inode = NULL;
++		}
+ 		if (!inode ||
+ 		    fuse_stale_inode(inode, o->generation, &o->attr)) {
+ 			if (inode)
+@@ -248,6 +250,7 @@
+ 		}
+ 
+ 		fuse_dentry_set_epoch(dentry, epoch);
++		fuse_dentry_found(dentry);
+ 		ihold(inode); /* d_splice_alias() eats a reference */
+ 		alias = d_splice_alias(inode, dentry);
+ 		d_lookup_done(dentry);
+@@ -264,13 +267,15 @@
+ 			iput(inode);
+ 			return PTR_ERR(dentry);
+ 		}
+-		if (alias)
++		if (alias) {
+ 			fuse_dentry_set_epoch(dentry, epoch);
++			fuse_dentry_found(dentry);
++		}
+ 		iput(inode);
+ 	}
+ 	if (fc->readdirplus_auto)
+ 		set_bit(FUSE_I_INIT_RDPLUS, &get_fuse_inode(inode)->state);
+-	fuse_change_entry_timeout(dentry, o);
++	fuse_confirm_name(dentry, o, attr_version);
+ 
+ 	dput(dentry);
+ 	return 0;
+diff --color -u -r a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -664,7 +664,7 @@
+ 	return error;
+ }
+ 
+-int chmod_common(const struct path *path, umode_t mode)
++static int do_chmod(const struct path *path, umode_t mode, unsigned int flag)
+ {
+ 	struct inode *inode = path->dentry->d_inode;
+ 	struct delegated_inode delegated_inode = { };
+@@ -682,7 +682,7 @@
+ 	if (error)
+ 		goto out_unlock;
+ 	newattrs.ia_mode = (mode & S_IALLUGO) | (inode->i_mode & ~S_IALLUGO);
+-	newattrs.ia_valid = ATTR_MODE | ATTR_CTIME;
++	newattrs.ia_valid = ATTR_MODE | ATTR_CTIME | flag;
+ 	error = notify_change(mnt_idmap(path->mnt), path->dentry,
+ 			      &newattrs, &delegated_inode);
+ out_unlock:
+@@ -697,10 +697,15 @@
+ 	return error;
+ }
+ 
++int chmod_common(const struct path *path, umode_t mode)
++{
++	return do_chmod(path, mode, 0);
++}
++
+ int vfs_fchmod(struct file *file, umode_t mode)
+ {
+ 	audit_file(file);
+-	return chmod_common(&file->f_path, mode);
++	return do_chmod(&file->f_path, mode, ATTR_ITSELF);
+ }
+ 
+ SYSCALL_DEFINE2(fchmod, unsigned int, fd, umode_t, mode)
+diff --color -u -r a/fs/utimes.c b/fs/utimes.c
+--- a/fs/utimes.c
++++ b/fs/utimes.c
+@@ -18,7 +18,8 @@
+ 	return nsec >= 0 && nsec <= 999999999;
+ }
+ 
+-int vfs_utimes(const struct path *path, struct timespec64 *times)
++static int set_utimes(const struct path *path, struct timespec64 *times,
++		      unsigned int flag)
+ {
+ 	int error;
+ 	struct iattr newattrs;
+@@ -38,7 +39,7 @@
+ 	if (error)
+ 		goto out;
+ 
+-	newattrs.ia_valid = ATTR_CTIME | ATTR_MTIME | ATTR_ATIME;
++	newattrs.ia_valid = ATTR_CTIME | ATTR_MTIME | ATTR_ATIME | flag;
+ 	if (times) {
+ 		if (times[0].tv_nsec == UTIME_OMIT)
+ 			newattrs.ia_valid &= ~ATTR_ATIME;
+@@ -76,6 +77,11 @@
+ 	mnt_drop_write(path->mnt);
+ out:
+ 	return error;
++}
++
++int vfs_utimes(const struct path *path, struct timespec64 *times)
++{
++	return set_utimes(path, times, 0);
+ }
+ EXPORT_SYMBOL_GPL(vfs_utimes);
+ 
+@@ -113,7 +119,7 @@
+ 	CLASS(fd, f)(fd);
+ 	if (fd_empty(f))
+ 		return -EBADF;
+-	return vfs_utimes(&fd_file(f)->f_path, times);
++	return set_utimes(&fd_file(f)->f_path, times, ATTR_ITSELF);
+ }
+ 
+ /*
+diff --color -u -r a/fs/dcache.c b/fs/dcache.c
+--- a/fs/dcache.c
++++ b/fs/dcache.c
+@@ -1337,7 +1337,8 @@
+ 	/*
+ 	 * Referenced dentries are still in use. If they have active
+ 	 * counts, just remove them from the LRU. Otherwise give them
+-	 * another pass through the LRU.
++	 * another pass through the LRU. Watched files and folders keep
++	 * their name: a virtio-fs host reports changes by name.
+ 	 */
+ 	if (dentry->d_lockref.count) {
+ 		d_lru_isolate(lru, dentry);
+@@ -1345,7 +1346,8 @@
+ 		return LRU_REMOVED;
+ 	}
+ 
+-	if (dentry->d_flags & DCACHE_REFERENCED) {
++	if (dentry->d_flags & DCACHE_REFERENCED ||
++	    (dentry->d_inode && READ_ONCE(dentry->d_inode->i_fsnotify_mask))) {
+ 		dentry->d_flags &= ~DCACHE_REFERENCED;
+ 		spin_unlock(&dentry->d_lock);
+ 
+diff --color -u -r a/fs/namei.c b/fs/namei.c
+--- a/fs/namei.c
++++ b/fs/namei.c
+@@ -5956,6 +5956,7 @@
+ {
+ 	struct mnt_idmap *idmap;
+ 	struct dentry *new_dentry;
++	const struct dentry *found;
+ 	struct path old_path, new_path;
+ 	struct delegated_inode delegated_inode = { };
+ 	int how = 0;
+@@ -5979,8 +5980,10 @@
+ 	if (error)
+ 		return error;
+ 
++	found = current->found_name;
+ 	new_dentry = filename_create(newdfd, new, &new_path,
+ 					(how & LOOKUP_REVAL));
++	current->found_name = found; /* the old one is what matters */
+ 	error = PTR_ERR(new_dentry);
+ 	if (IS_ERR(new_dentry))
+ 		goto out_putpath;
+diff --color -u -r a/include/linux/fs.h b/include/linux/fs.h
+--- a/include/linux/fs.h
++++ b/include/linux/fs.h
+@@ -237,6 +237,7 @@
+ #define ATTR_TIMES_SET	(1 << 16)
+ #define ATTR_TOUCH	(1 << 17)
+ #define ATTR_DELEG	(1 << 18) /* Delegated attrs. Don't break write delegations */
++#define ATTR_ITSELF	(1 << 30) /* This file is meant, whatever its name is by now */
+ 
+ /*
+  * Whiteout is represented by a char device.  The following constants define the
 diff --color -u -r a/include/linux/sched.h b/include/linux/sched.h
 --- a/include/linux/sched.h	2026-12-23 13:15:17
 +++ b/include/linux/sched.h	2026-12-23 20:52:34
-@@ -871,6 +871,10 @@
+@@ -871,6 +871,13 @@
  	unsigned long			wakee_flip_decay_ts;
  	struct task_struct		*last_wakee;
  
 +	/* CPU time at the first sync wakeup since the last sleep, and how much follows it */
 +	u64				wake_exec;
 +	u64				wake_tail;
++
++	/* The last name that was looked up on virtio-fs. Only to compare: it may be freed. */
++	const struct dentry		*found_name;
 +
  	/*
  	 * recent_used_cpu is initially set as the last CPU used by a task

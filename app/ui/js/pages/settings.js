@@ -1,7 +1,7 @@
 // The engine's own settings. They live in config.json, and only what is changed here is written.
-import { get, invoke } from "../api.js";
+import { invoke } from "../api.js";
 import { wide } from "../list.js";
-import { bytes, plural } from "../text.js";
+import { bytes } from "../text.js";
 import { button, controls, dialog, el, failure, say } from "../ui.js";
 
 const MIB = 1048576;
@@ -52,10 +52,10 @@ export const settings = {
         }
         await show();
         if (app.state !== "running") return say("Saved for the next start");
-        const n = (await get("/containers/json").catch(() => [])).length;
+        const running = (await app.count())?.text;
         dialog({
-          title: "Restart the engine now?", action: "Restart", danger: n > 0,
-          text: `Your settings are saved. They count from the next start.${n ? ` ${plural(n, "container")} will be stopped. Those that are set to start again come back.` : ""}`,
+          title: "Restart the engine now?", action: "Restart", danger: !!running,
+          text: `Your settings are saved. They count from the next start.${running ? ` ${running} will be stopped. Those that are set to start again come back.` : ""}`,
           async run() {
             await invoke("power", { on: false });
             await invoke("power", { on: true });
@@ -64,10 +64,11 @@ export const settings = {
       }
       box.replaceChildren(
         el("form", { oninput: () => { save.hidden = !Object.keys(changes()).length; }, onsubmit: (e) => { e.preventDefault(); if (!save.hidden) apply(); } },
-          parts.map(([title, text, f]) => el("section.card", {}, el("h3", {}, title), text && el("p", {}, text), f.nodes())), save),
-        el("section.card", {}, el("h3", {}, "As a file"),
-          el("p", {}, "Everything else, such as shared folders and the size of the disk, is in config.json. Docker’s own settings, such as mirrors, are in daemon.json."),
-          el("div.buttons", {}, button("Open config.json", () => open("config.json"), { icon: "file" }), button("Open daemon.json", () => open("daemon.json"), { icon: "file" }))));
+          parts.map(([title, text, f]) => el("section.card", {}, el("h3", {}, title), text && el("p", {}, text), f.nodes())),
+          el("section.card", {}, el("h3", {}, "As a file"),
+            el("p", {}, "Everything else, such as shared folders and the size of the disk, is in config.json. Docker’s own settings, such as mirrors, are in daemon.json."),
+            el("div.buttons", {}, button("Open config.json", () => open("config.json"), { icon: "file" }), button("Open daemon.json", () => open("daemon.json"), { icon: "file" }))),
+          save));
     };
     show();
     return {};

@@ -31,6 +31,9 @@ const FATTR_MTIME_NOW: u32 = 256;
 pub const FATTR_LOCKOWNER: u32 = 512;
 const FATTR_CTIME: u32 = 1024;
 const FATTR_KILL_SUIDGID: u32 = 2048;
+// Coble's guest only: fails with ESTALE if someone else changed the file since it had the ctime that
+// comes along. Its name may be another file's by then.
+const FATTR_IF_CTIME: u32 = 1 << 30;
 
 bitflags! {
     pub struct SetattrValid: u32 {
@@ -44,6 +47,7 @@ bitflags! {
         const MTIME_NOW = FATTR_MTIME_NOW;
         const CTIME = FATTR_CTIME;
         const KILL_SUIDGID = FATTR_KILL_SUIDGID;
+        const IF_CTIME = FATTR_IF_CTIME;
     }
 }
 
@@ -539,8 +543,10 @@ pub const ATTR_SUBMOUNT: u32 = 1;
 /// Ours, for the kernel of `guest/`: nobody but the guest changed the file since it knew it.
 pub const ATTR_OWN: u32 = 1 << 30;
 
-/// Ours too: the bits of an open reply's flags from here on tell the size and time of the file.
-pub const OPEN_HASH_SHIFT: u32 = 8;
+/// Ours too: the bits of an open reply's flags from here on tell the time of the file's last change,
+/// and this one that the guest made it.
+pub const OPEN_HASH_SHIFT: u32 = 9;
+pub const OPEN_OWN: u32 = 1 << 8;
 
 /// Kill suid and sgid if executable
 pub const OPEN_KILL_SUIDGID: u32 = 1;

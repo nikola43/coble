@@ -9,6 +9,7 @@ www=$(mktemp -d); echo from-the-mac > "$www/x"
 python3 -m http.server --bind 127.0.0.1 -d "$www" $port >/dev/null 2>&1 & server=$!
 trap 'kill $server; wait $server 2>/dev/null; docker rm -f n-web n-app n-host >/dev/null 2>&1; docker network rm n-net >/dev/null 2>&1; rm "$www/x"; rmdir "$www"' EXIT
 docker network create n-net >/dev/null
+for _ in $(seq 50); do curl -s -o /dev/null http://127.0.0.1:$port/x && break; sleep 0.1; done
 get="wget -T 5 -qO- http://host.docker.internal:$port/x"
 ok "host.docker.internal" "$(docker run --rm $image $get)" from-the-mac
 ok "in a network of its own" "$(docker run --rm --network n-net $image $get)" from-the-mac
@@ -27,7 +28,8 @@ serve app 3000 --expose 3000 &
 serve host 8099 --network host &
 wait $!
 for _ in $(seq 30); do curl -s -m 1 -o /dev/null http://n-host.coble.local:8099 && break; sleep 0.1; done
-s=$(ms); ok "a container by name" "$(curl -s -m 9 http://n-web.coble.local)" web; echo "      in $(($(ms) - s)) ms"
+s=$(ms); ok "a container by name" "$(curl -s -m 9 http://n-web.coble.local)" web
+[ $(($(ms) - s)) -lt 1000 ] || ok "and that is quick" "$(($(ms) - s)) ms" "less" # 5 s if macOS misses an IPv6 address
 ok "as a Compose service" "$(curl -s -m 9 http://web.shop.coble.local)" web
 ok "on the port it declares" "$(curl -s -m 9 http://n-app.coble.local)$(curl -s -m 9 http://n-app.coble.local:3000)" appapp
 ok "from another network" "$(docker run --rm $image wget -T 5 -qO- http://n-web.coble.local)" web

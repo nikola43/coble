@@ -2,6 +2,8 @@
 //! `echo 'return document.title' | nc -U $COBLE_HOME/app-probe.sock` prints the result.
 
 use crate::engine::Engine;
+use objc2::{class, msg_send, runtime::AnyObject};
+use objc2_foundation::{NSPoint, NSString};
 use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_void},
@@ -52,6 +54,11 @@ pub fn listen(app: AppHandle) {
                 let _ = app.run_on_main_thread(move || crate::shell::on_menu(&handle, &menu));
                 continue;
             }
+            if let Some(key) = script.trim().strip_prefix("cmd ") {
+                let (handle, key) = (app.clone(), key.to_string());
+                let _ = app.run_on_main_thread(move || press(&handle, &key));
+                continue;
+            }
             if script.trim() == "close" {
                 let closed = app.get_webview_window("main").map(|w| w.close());
                 let _ = writeln!(stream, "{closed:?}");
@@ -80,6 +87,32 @@ pub fn listen(app: AppHandle) {
             ));
         }
     });
+}
+
+/// ⌘ and a key ("n 45": the letter and its key code), as AppKit hands it out: first to the window,
+/// and to the menu if nobody there wants it.
+fn press(app: &AppHandle, key: &str) {
+    let (key, code) = key.split_once(' ').unwrap_or((key, ""));
+    let code: u16 = code.parse().unwrap_or(0);
+    let Some(window) = app.get_webview_window("main").and_then(|w| w.ns_window().ok()) else {
+        return;
+    };
+    let (window, text) = (window.cast::<AnyObject>(), NSString::from_str(key));
+    // SAFETY: on the main thread, with a window that is alive. 10 is a key going down, 1 << 20 is ⌘.
+    unsafe {
+        let number: isize = msg_send![window, windowNumber];
+        let process: *mut AnyObject = msg_send![class!(NSProcessInfo), processInfo];
+        let now: f64 = msg_send![process, systemUptime];
+        let event: *mut AnyObject = msg_send![class!(NSEvent), keyEventWithType: 10usize, location: NSPoint::ZERO,
+            modifierFlags: 1usize << 20, timestamp: now, windowNumber: number, context: std::ptr::null_mut::<AnyObject>(),
+            characters: &*text, charactersIgnoringModifiers: &*text, isARepeat: false, keyCode: code];
+        let taken: bool = msg_send![window, performKeyEquivalent: event];
+        if !taken {
+            let host: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+            let menu: *mut AnyObject = msg_send![host, mainMenu];
+            let _: bool = msg_send![menu, performKeyEquivalent: event];
+        }
+    }
 }
 
 #[tauri::command]

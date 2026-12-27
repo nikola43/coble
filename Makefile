@@ -34,8 +34,10 @@ test-engine:                 ## Everything that needs the running engine
 	test/mounts.sh
 	python3 test/ports.py
 	python3 test/listing.py
-	python3 test/bothsides.py 20
-	python3 test/events.py
+	@echo "changes from both sides, four programs at a time"  # together they found what each alone did not
+	@for t in "bothsides 20" "bothsides 20" "bothsides 20" events; do \
+	  set -- $$t; python3 test/$$1.py $$2 & pids="$$pids $$!"; done; \
+	  for p in $$pids; do wait $$p || bad=1; done; exit $$bad
 	python3 test/kubelet.py
 	python3 test/memory.py 20
 	test/disks.sh
@@ -50,7 +52,7 @@ patches:
 	@for c in $(VENDORED); do \
 	  name=$${c%-[0-9]*.*.*-*}; name=$${name%-[0-9]*.[0-9]*.[0-9]*}; \
 	  orig=$$(ls -d $(HOME)/.cargo/registry/src/*/$$c | head -1); \
-	  diff -urN -x '.cargo*' -x Cargo.lock $$orig vendor/$$name \
+	  diff -urN -x '.cargo*' -x Cargo.lock -x target $$orig vendor/$$name \
 	    | sed -E "s#^(---|\+\+\+) (.*/)?($$c|vendor/$$name)/([^[:space:]]+).*#\1 $$name/\4#; /^diff /d" > patches/$$name.patch; \
 	  echo "patches/$$name.patch: $$(grep -c '^+++' patches/$$name.patch) files, $$(grep -c '^+[^+]' patches/$$name.patch) lines added, $$(grep -c '^-[^-]' patches/$$name.patch) removed"; \
 	done

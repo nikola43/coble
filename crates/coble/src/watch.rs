@@ -1,6 +1,9 @@
 //! Hot reload and long caches. Follows changes on the Mac below the folders that running
 //! containers have mounted, and tells the guest about each one: its kernel drops what it cached
 //! for the file and wakes inotify watchers. Changes made by the guest itself are not reported.
+//!
+//! macOS reports late, so the guest doubts what it knows when a program starts. It sends a number
+//! then, which goes as a mark into each stream, and gets it back once all of them reported it.
 
 use crate::config::Config;
 use krun_devices::virtio::fs::macos::watch::{changed_in, set_roots};
@@ -12,12 +15,16 @@ use std::{
     path::{Path, PathBuf},
     ptr::null,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering::Relaxed},
     },
     time::Duration,
 };
-use tokio::{io::AsyncWriteExt, net::UnixStream, sync::mpsc};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    net::UnixStream,
+    sync::mpsc,
+};
 
 /// Batches of `<inotify mask> <path>\0`.
 static QUEUE: OnceLock<mpsc::Sender<Vec<u8>>> = OnceLock::new();
@@ -25,11 +32,73 @@ static LOST: AtomicBool = AtomicBool::new(false);
 /// No path: anything may have changed.
 const EVERYTHING: &[u8] = b"0 \0";
 
+/// Every stream watches this folder as well. It has one file, whose name is the last mark.
+static MARKS_DIR: OnceLock<PathBuf> = OnceLock::new();
+static MARKS: Mutex<Marks> = Mutex::new(Marks {
+    last: 0,
+    doubt: None,
+    reported: BTreeMap::new(),
+});
+
+struct Marks {
+    last: u64,
+    /// The guest's number for its doubt, and the first mark after that began.
+    doubt: Option<(u64, u64)>,
+    /// The last mark that each stream reported, by the stream's address.
+    reported: BTreeMap<usize, u64>,
+}
+
+impl Marks {
+    /// Makes the folder, with the first mark in it.
+    fn start(dir: &Path) -> io::Result<()> {
+        fs::create_dir_all(dir)?;
+        for old in fs::read_dir(dir)? {
+            fs::remove_file(old?.path())?;
+        }
+        fs::write(dir.join("0"), "")?;
+        let _ = MARKS_DIR.set(fs::canonicalize(dir)?);
+        Ok(())
+    }
+
+    fn doubt(&mut self, n: u64) {
+        self.doubt = Some((n, self.last + 1));
+        self.mark();
+    }
+
+    fn mark(&mut self) {
+        let Some(dir) = MARKS_DIR.get() else { return };
+        let last = dir.join(self.last.to_string());
+        self.last += 1;
+        let next = dir.join(self.last.to_string());
+        // macOS merges some changes with the one before, but never these. If it fails, the guest
+        // goes on asking until the next one.
+        if let Err(e) = fs::rename(last, &next).or_else(|_| fs::write(&next, "")) {
+            log::warn!("marking {}: {e}", next.display());
+        }
+    }
+
+    /// Each stream passes on what it reported before this, so all of that is in the queue.
+    fn reported(&mut self, stream: usize, mark: u64) {
+        if let Some(last) = self.reported.get_mut(&stream) {
+            *last = mark.max(*last);
+        }
+        if let Some((n, first)) = self.doubt
+            && self.reported.values().all(|mark| *mark >= first)
+        {
+            queue(format!("0 {n}\0").into_bytes());
+            self.doubt = None;
+        }
+    }
+}
+
 /// Passes changes on for as long as the process lives.
 pub fn start(cfg: Arc<Config>) {
     let (tx, mut rx) = mpsc::channel(256);
     if QUEUE.set(tx).is_err() {
         return;
+    }
+    if let Err(e) = Marks::start(&cfg.path("marks")) {
+        log::warn!("marks for changed files: {e}");
     }
     tokio::spawn(async move {
         loop {
@@ -42,16 +111,25 @@ pub fn start(cfg: Arc<Config>) {
 }
 
 async fn deliver(cfg: &Config, rx: &mut mpsc::Receiver<Vec<u8>>) -> io::Result<()> {
-    let mut guest = UnixStream::connect(cfg.path("ctl.sock")).await?;
+    let guest = UnixStream::connect(cfg.path("ctl.sock")).await?;
+    let (doubts, mut guest) = guest.into_split();
+    let mut doubts = BufReader::new(doubts).lines();
     guest.write_all(b"changes\n").await?;
     LOST.store(true, Relaxed); // a broken earlier connection may have swallowed some
-    while let Some(batch) = rx.recv().await {
-        guest.write_all(&batch).await?;
-        if LOST.swap(false, Relaxed) {
-            guest.write_all(EVERYTHING).await?;
+    loop {
+        tokio::select! {
+            Some(batch) = rx.recv() => {
+                if LOST.swap(false, Relaxed) {
+                    guest.write_all(EVERYTHING).await?;
+                }
+                guest.write_all(&batch).await?;
+            }
+            doubt = doubts.next_line() => match doubt?.map(|n| n.parse()) {
+                Some(Ok(n)) => MARKS.lock().unwrap().doubt(n),
+                _ => return Err(io::ErrorKind::UnexpectedEof.into()),
+            },
         }
     }
-    Ok(())
 }
 
 fn queue(batch: Vec<u8>) {
@@ -84,6 +162,10 @@ impl Watcher {
                 && let Some(stream) = Stream::new(root)
             {
                 self.0.insert(root.clone(), stream);
+                let mut marks = MARKS.lock().unwrap();
+                if marks.doubt.is_some() {
+                    marks.mark(); // this stream began after the last one
+                }
             }
         }
         // The file server relies on a stream only after it started, and no longer when it ends.
@@ -160,26 +242,32 @@ impl Stream {
     fn new(root: &Path) -> Option<Self> {
         const NO_DEFER: u32 = 0x2;
         const WATCH_ROOT: u32 = 0x4;
-        const IGNORE_SELF: u32 = 0x8;
         const FILE_EVENTS: u32 = 0x10;
-        const FLAGS: u32 = NO_DEFER | WATCH_ROOT | IGNORE_SELF | FILE_EVENTS;
+        const MARK_SELF: u32 = 0x20;
+        const FLAGS: u32 = NO_DEFER | WATCH_ROOT | FILE_EVENTS | MARK_SELF;
         const SINCE_NOW: u64 = u64::MAX;
-        let root = CString::new(root.as_os_str().as_bytes()).ok()?;
+        // Only within one stream do reports arrive in the order in which things happened.
+        let paths = [Some(root), MARKS_DIR.get().map(|dir| &**dir)];
+        let paths = paths.into_iter().flatten();
+        let paths: Result<Vec<_>, _> = paths
+            .map(|p| CString::new(p.as_os_str().as_bytes()))
+            .collect();
+        let paths = paths.ok()?;
         // SAFETY: every CF object is released once, and the stream retains what it needs.
         unsafe {
-            let path = CFStringCreateWithFileSystemRepresentation(null(), root.as_ptr());
-            if path.is_null() {
-                return None;
-            }
-            let paths = CFArrayCreate(null(), &path, 1, &raw const kCFTypeArrayCallBacks);
+            let cf = |p: &CString| CFStringCreateWithFileSystemRepresentation(null(), p.as_ptr());
+            let cf: Vec<_> = paths.iter().map(cf).filter(|p| !p.is_null()).collect();
+            let count = cf.len() as isize;
+            let paths = CFArrayCreate(null(), cf.as_ptr(), count, &raw const kCFTypeArrayCallBacks);
             let stream =
                 FSEventStreamCreate(null(), on_events, null(), paths, SINCE_NOW, 0.01, FLAGS);
-            CFRelease(path);
+            cf.into_iter().for_each(|p| CFRelease(p));
             CFRelease(paths);
             if stream.is_null() {
                 return None;
             }
             let stream = Self(stream);
+            MARKS.lock().unwrap().reported.insert(stream.0 as usize, 0);
             FSEventStreamSetDispatchQueue(stream.0, dispatch_get_global_queue(0, 0));
             (FSEventStreamStart(stream.0) != 0).then_some(stream)
         }
@@ -188,6 +276,8 @@ impl Stream {
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        let address = self.0 as usize;
+        MARKS.lock().unwrap().reported.remove(&address);
         // SAFETY: the stream was created and given a queue in `new`, and is not used after this.
         unsafe {
             FSEventStreamStop(self.0);
@@ -198,7 +288,7 @@ impl Drop for Stream {
 }
 
 extern "C" fn on_events(
-    _: *const c_void,
+    stream: *const c_void,
     _: *mut c_void,
     count: usize,
     paths: *const *const c_char,
@@ -211,8 +301,10 @@ extern "C" fn on_events(
         let flags = std::slice::from_raw_parts(flags, count);
         paths.iter().map(|p| CStr::from_ptr(*p)).zip(flags)
     };
+    const OWN: u32 = 0x8_0000;
     let mut batch = Vec::new();
     let mut parent = (PathBuf::new(), false);
+    let mut mark = None;
     for (path, flags) in events {
         let Some(mask) = inotify_mask(*flags) else {
             changed_in(0, 0);
@@ -221,6 +313,13 @@ extern "C" fn on_events(
         };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
         let Some(dir) = path.parent() else { continue };
+        if flags & OWN != 0 {
+            if MARKS_DIR.get().is_some_and(|marks| marks == dir) {
+                let n = path.file_name().and_then(OsStr::to_str);
+                mark = mark.max(n.and_then(|n| n.parse().ok()));
+            }
+            continue;
+        }
         if parent.0 != dir {
             let known = |m: fs::Metadata| changed_in(m.dev() as i32, m.ino());
             // On exFAT and FAT, the file server does not know files by number.
@@ -236,6 +335,9 @@ extern "C" fn on_events(
     }
     if !batch.is_empty() {
         queue(batch);
+    }
+    if let Some(mark) = mark {
+        MARKS.lock().unwrap().reported(stream as usize, mark);
     }
 }
 
@@ -275,10 +377,17 @@ mod tests {
         assert_eq!(inotify_mask(0x1000 | 0x10000), Some(0x2));
         assert_eq!(inotify_mask(0x800 | 0x10000), Some(0x300));
         assert_eq!(inotify_mask(0x1), None);
+        Marks::start(&dir.join("marks")).unwrap();
         let mut w = Watcher::default();
         let sources = [dir.clone(), dir.join("missing"), "/usr".into()];
         w.set(sources.iter(), &["/private/var/folders".into()]);
         assert_eq!(w.0.len(), 1);
+        for n in [7, 8] {
+            MARKS.lock().unwrap().doubt(n);
+            let mut wait = (0..500).map(|_| std::thread::sleep(Duration::from_millis(10)));
+            let done = wait.find_map(|()| rx.try_recv().ok());
+            assert_eq!(done.unwrap(), format!("0 {n}\0").into_bytes());
+        }
         w.set([].iter(), &[]);
         assert_eq!(rx.try_recv().unwrap(), EVERYTHING);
         fs::remove_dir_all(&dir).unwrap();

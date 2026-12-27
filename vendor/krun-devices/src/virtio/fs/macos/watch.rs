@@ -3,7 +3,7 @@
 //! Folders whose changes the embedder follows, for example with FSEvents, and passes on to the
 //! guest. The guest may then keep what it learned below them for much longer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr};
 use std::fs::File;
 use std::os::fd::AsRawFd;
@@ -26,12 +26,13 @@ static CHANGES: AtomicU64 = AtomicU64::new(0);
 /// before adding it here. After removing one, make the guest drop its caches: they may still be
 /// long-lived.
 pub fn set_roots(roots: BTreeMap<(i32, u64), PathBuf>) {
-    let mut current = ROOTS.write().unwrap();
-    let removed = !current.keys().all(|root| roots.contains_key(root));
-    *current = roots;
+    let current: BTreeSet<_> = roots.keys().copied().collect();
+    // Whoever has locked a table of inodes may ask for the roots, so this must not hold both.
+    let before = std::mem::replace(&mut *ROOTS.write().unwrap(), roots);
+    let removed = !before.keys().all(|root| current.contains(root));
     for inodes in SHARES.read().unwrap().iter().filter_map(Weak::upgrade) {
-        for data in inodes.read().unwrap().values() {
-            if current.contains_key(&(data.dev, data.ino)) {
+        for data in inodes.write().unwrap().values() {
+            if current.contains(&(data.dev, data.ino)) {
                 data.watched.store(true, Ordering::Relaxed);
             } else if removed {
                 // Lookups from a remaining root set it again on their way down.
@@ -82,13 +83,18 @@ pub(super) fn add_share(inodes: Weak<Inodes>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    /// All tests share `ROOTS`, so only one that changes them may run at a time.
+    pub static CHANGES_ROOTS: Mutex<()> = Mutex::new(());
 
     #[test]
     fn knows_folders_below_a_root_by_their_path() {
+        let _alone = CHANGES_ROOTS.lock().unwrap();
         let parent = std::env::temp_dir().join(format!("krun-roots-{}", std::process::id()));
         fs::create_dir_all(parent.join("root/a/b")).unwrap();
         fs::create_dir_all(parent.join("root2")).unwrap();

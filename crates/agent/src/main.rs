@@ -527,6 +527,7 @@ fn poweroff() -> ! {
 
 fn docker(client: OwnedFd) {
     read_around(u32::MAX);
+    doubt();
     wait_for(DOCKER_SOCK);
     match UnixStream::connect(DOCKER_SOCK) {
         Ok(engine) => pump(client, engine.into()),
@@ -645,9 +646,40 @@ fn ctl(client: OwnedFd) -> io::Result<()> {
     File::from(client).write_all(format!("{reply}\n").as_bytes())
 }
 
+/// How often the kernel began to doubt what it knows about the Mac's files, and the Mac's end.
+static DOUBTS: Mutex<(u64, Option<OwnedFd>)> = Mutex::new((0, None));
+
+/// macOS reports changes about 10 ms late, and later if it is busy. A program that starts now shall
+/// see all that happened before, so the kernel asks the Mac again for what it uses, until all of
+/// that is reported.
+fn doubt() {
+    let mut doubts = DOUBTS.lock().unwrap();
+    doubts.0 += 1;
+    host_lag(true);
+    if let (n, Some(mac)) = &*doubts {
+        let n = format!("{n}\n");
+        let flags = libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL;
+        // SAFETY: a live socket, and as many bytes as there are. If this fails, the kernel goes on
+        // asking until the next one gets through.
+        unsafe { libc::send(mac.as_raw_fd(), n.as_ptr().cast(), n.len(), flags) };
+    }
+}
+
+/// Of guest/kernel.patch.
+fn host_lag(lag: bool) {
+    let lag = if lag { "1" } else { "0" };
+    soft(
+        "host_lag",
+        fs::write("/sys/module/fuse/parameters/host_lag", lag),
+    );
+}
+
 /// Reads `<inotify mask> <path>\0` for each file that changed on the Mac. The kernel then drops
 /// what it cached for the file and wakes inotify watchers. No path: anything may have changed.
+/// A number instead: all that happened before this doubt is reported.
 fn changes(client: OwnedFd) -> io::Result<()> {
+    DOUBTS.lock().unwrap().1 = Some(client.try_clone()?);
+    doubt(); // those before had nobody to tell
     let mut records = BufReader::new(File::from(client));
     let mut open: Option<(Vec<u8>, File)> = None;
     let mut record = Vec::new();
@@ -668,6 +700,11 @@ fn changes(client: OwnedFd) -> io::Result<()> {
             }
             if let Some((_, dir)) = &open {
                 host_change(dir, mask, &path[slash + 1..]);
+            }
+        } else if !path.is_empty() {
+            let doubts = DOUBTS.lock().unwrap();
+            if path == doubts.0.to_string().as_bytes() {
+                host_lag(false);
             }
         } else {
             for line in fs::read_to_string("/proc/mounts")?.lines() {
@@ -778,6 +815,7 @@ fn containers() -> usize {
 /// Runs a command for `coble shell`, see `PORT_CTL`.
 // ponytail: the terminal keeps the size it started with. Another request could pass on a new one.
 fn exec(client: OwnedFd, rows: u16, cols: u16, argv: &[String]) -> io::Result<()> {
+    doubt();
     let mut cmd = Command::new("/bin/sh"); // which says so if it cannot run the program
     cmd.args(["-c", "exec \"$@\"", "sh"])
         .args(argv)

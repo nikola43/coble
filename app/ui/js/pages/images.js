@@ -72,7 +72,7 @@ const layers = {
       const most = Math.max(1, ...list.map((l) => l.Size));
       box.replaceChildren(...list.map((l) => {
         const step = l.CreatedBy.replace(/^\/bin\/sh -c #\(nop\)\s*/, "").replace(/^(RUN )?\/bin\/sh -c /, "RUN ").replace(/ # buildkit$/, "") || l.Comment;
-        return el("li", {}, el("strong", {}, l.Size ? bytes(l.Size) : "–"), meter(l.Size / most), el("code", { title: step }, step));
+        return el("li", {}, el("strong", {}, l.Size ? bytes(l.Size) : "–"), l.Size ? meter(l.Size / most) : el("span", {}), el("code", { title: step }, step));
       }));
     }, (error) => box.replaceChildren(failure(error)));
   },

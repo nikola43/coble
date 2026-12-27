@@ -437,6 +437,7 @@ struct DirStream {
 #[derive(Clone, Copy)]
 struct Filled {
     at: Instant,
+    asked: i64,
     host_changes: u64,
     guest_changes: u64,
 }
@@ -445,6 +446,7 @@ impl Filled {
     fn now() -> Self {
         Self {
             at: Instant::now(),
+            asked: seconds(),
             host_changes: watch::changes(),
             guest_changes: CHANGES.load(Ordering::Acquire),
         }
@@ -664,6 +666,37 @@ impl Drop for HandleData {
         self.data.open_handles.fetch_sub(1, Ordering::AcqRel);
         OPEN_FILES.fetch_sub(u64::from(!self.directory), Ordering::AcqRel);
     }
+}
+
+/// The time in seconds, as file dates have it.
+fn seconds() -> i64 {
+    unsafe { libc::time(std::ptr::null_mut()) }
+}
+
+/// Whether the file may have got another name after the host was `asked` about it. A rename sets the
+/// ctime when it is done; this leaves a second to spare.
+fn renamed_since(st: &bindings::stat64, asked: i64) -> bool {
+    let created = (st.st_birthtime, st.st_birthtime_nsec) == (st.st_ctime, st.st_ctime_nsec);
+    !created && st.st_ctime + 1 >= asked
+}
+
+/// The answer to a question about a name, and whether the guest may keep the name. macOS finds the
+/// file first and reads its dates after that. If the file gets another name in between, the answer
+/// is the old name with the new date, and the guest, which goes by the date, would never notice.
+/// Asking again gives another answer then.
+fn settled<T>(
+    ask: impl Fn() -> io::Result<T>,
+    st: impl Fn(&T) -> &bindings::stat64,
+) -> io::Result<(T, bool)> {
+    let asked = seconds();
+    let first = ask()?;
+    if !renamed_since(st(&first), asked) {
+        return Ok((first, true));
+    }
+    let second = ask()?;
+    let file = |answer: &T| (st(answer).st_ino, version(st(answer)));
+    let sure = file(&first) == file(&second);
+    Ok((second, sure))
 }
 
 /// The error for an inode whose path is gone, because the host deleted or replaced the file. It makes
@@ -1394,7 +1427,7 @@ impl PassthroughFs {
                 };
                 let inodes = self.inodes.read().unwrap();
                 let changed = inodes.get_alt(&key).is_some_and(|d| filled.before(&d.changed));
-                !changed && !ds.removed.contains(name)
+                !changed && !renamed_since(st, filled.asked) && !ds.removed.contains(name)
             });
             let stat = stat.map(|(st, (_, age))| (st, age));
             match add_entry(entry, may_have_override, stat) {
@@ -1465,9 +1498,10 @@ impl PassthroughFs {
             data.touch();
         }
         let mut watched = data.watched.load(Ordering::Relaxed);
-        if directory && !watched && watch::is_below_root(data.dev, &file.read().unwrap()) {
-            data.watched.store(true, Ordering::Relaxed);
-            watched = true;
+        if directory && !watched {
+            let _before_or_after_set_roots = self.inodes.read().unwrap();
+            watched = watch::is_below_root(data.dev, &file.read().unwrap());
+            data.watched.fetch_or(watched, Ordering::Relaxed);
         }
         // Listing a directory again is much cheaper than asking for each file in it.
         let recent = |at: &Instant| at.elapsed() < self.cfg.attr_timeout;
@@ -1481,6 +1515,10 @@ impl PassthroughFs {
         }
         let unchanged = st.is_some_and(|st| data.opened(version(&st)))
             && (!directory || watched && data.listed.lock().unwrap().as_ref().is_some_and(recent));
+        let hash = st.filter(|_| !directory).map_or(0, |st| match data.own(&st) {
+            0 => ctime_hash(&st),
+            _ => ctime_hash(&st) | fuse::OPEN_OWN,
+        });
         self.handles
             .write()
             .unwrap()
@@ -1492,7 +1530,6 @@ impl PassthroughFs {
                 opts.set(OpenOptions::KEEP_CACHE, unchanged);
                 opts.set(OpenOptions::CACHE_DIR, directory && watched);
                 opts.set(OpenOptions::NOFLUSH, !self.writeback.load(Ordering::Relaxed));
-                let hash = st.filter(|_| !directory).map_or(0, |st| ctime_hash(&st));
                 // Safe because these bits mean something to the guest, too.
                 opts | unsafe { OpenOptions::from_bits_unchecked(hash) }
             }
@@ -1570,13 +1607,14 @@ impl PassthroughFs {
 
     /// The reply for a file with these attributes; takes a reference on its inode. `exact` says that
     /// the guest asked for the very name the file has on disk, which is the name that changes to it
-    /// are reported under.
+    /// are reported under, and `sure` that it still has that name (see `settled`).
     fn entry(
         &self,
         parent: &Arc<InodeData>,
         name: &[u8],
         mut st: bindings::stat64,
         exact: bool,
+        sure: bool,
     ) -> Entry {
         let is_dir = st.st_mode & libc::S_IFMT == libc::S_IFDIR;
         let submount = is_dir
@@ -1598,13 +1636,13 @@ impl PassthroughFs {
         };
         st.st_ino = key.ino;
         // A file with a second name can change without anyone hearing of it here.
-        let watched = parent.watched.load(Ordering::Relaxed)
-            && st.st_dev == parent.dev
-            && (is_dir || exact && st.st_nlink == 1);
-        // Matches with the release store in `forget`.
+        let reported = st.st_dev == parent.dev && (is_dir || exact && st.st_nlink == 1);
+        let watched = || reported && parent.watched.load(Ordering::Relaxed);
+        // Matches with the release store in `forget`. As the table is locked, `set_roots` comes
+        // either before or after this.
         let reference = |data: &Arc<InodeData>| {
             data.refcount.fetch_add(1, Ordering::Acquire);
-            let watched = watched || is_dir && watch::is_root(st.st_dev, st.st_ino);
+            let watched = watched() || is_dir && watch::is_root(st.st_dev, st.st_ino);
             data.watched.store(watched, Ordering::Relaxed);
             (data.inode, data.own(&st))
         };
@@ -1622,11 +1660,11 @@ impl PassthroughFs {
                 Err(_) => Place::Gone,
             };
             let data = InodeData::new(inode, key.ino, st.st_dev, place, 1);
-            data.watched.fetch_or(watched, Ordering::Relaxed);
+            data.watched.fetch_or(watched(), Ordering::Relaxed);
             inodes.insert(inode, key, data);
             (inode, 0)
         });
-        let long = (watched && exact).then_some(watch::LONG);
+        let long = (exact && watched()).then_some(watch::LONG);
         // A Mac process that keeps a file open can write to it for hours before that is reported.
         let is_file = st.st_mode & libc::S_IFMT == libc::S_IFREG;
 
@@ -1636,7 +1674,10 @@ impl PassthroughFs {
             attr: st,
             attr_flags: own | if submount { fuse::ATTR_SUBMOUNT } else { 0 },
             attr_timeout: long.filter(|_| !is_file).unwrap_or(self.cfg.attr_timeout),
-            entry_timeout: long.unwrap_or(self.cfg.entry_timeout),
+            entry_timeout: match sure {
+                true => long.unwrap_or(self.cfg.entry_timeout),
+                false => Duration::ZERO,
+            },
         }
     }
 
@@ -1655,15 +1696,20 @@ impl PassthroughFs {
         let parent_data = self.inodes.read().unwrap().get(&parent).cloned();
         let parent_data = parent_data.ok_or_else(ebadf)?;
         let c_path = self.name_to_path(parent, name)?;
-        let (mut exact, mut stat) = (false, None);
-        if parent_data.watched.load(Ordering::Relaxed) {
-            (exact, stat) = NamedStat::lookup(&c_path)?;
-        }
-        let st = match stat {
-            Some(st) => self.cfg.owned(&ctx, st),
-            None => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
+        let watched = parent_data.watched.load(Ordering::Relaxed);
+        let ask = || {
+            let (mut exact, mut stat) = (false, None);
+            if watched {
+                (exact, stat) = NamedStat::lookup(&c_path)?;
+            }
+            let st = match stat {
+                Some(st) => self.cfg.owned(&ctx, st),
+                None => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
+            };
+            Ok((exact, st))
         };
-        Ok(self.entry(&parent_data, name.to_bytes(), st, exact))
+        let ((exact, st), sure) = settled(ask, |(_, st)| st)?;
+        Ok(self.entry(&parent_data, name.to_bytes(), st, exact, sure))
     }
 
     fn do_getattr(&self, ctx: &Context, inode: Inode) -> io::Result<(bindings::stat64, Duration)> {
@@ -2337,16 +2383,16 @@ impl FileSystem for PassthroughFs {
         self.do_readdir(inode, handle, size, offset, true, |mut dir_entry, _, stat| {
             let age = stat.map_or(Duration::ZERO, |(_, age)| age);
             let stat = match stat {
-                Some((st, _)) => Ok(self.cfg.owned(&ctx, st)),
+                Some((st, _)) => Ok((self.cfg.owned(&ctx, st), true)),
                 None => {
                     // The directory stream keeps each name without a NUL, and without "." and "..".
                     let name = CString::new(dir_entry.name).map_err(|_| einval())?;
                     let path = self.name_to_path(inode, &name)?;
-                    lstat(&ctx, self.cfg.ownership(), &path, false)
+                    settled(|| lstat(&ctx, self.cfg.ownership(), &path, false), |st| st)
                 }
             };
             let mut entry = match stat {
-                Ok(st) => self.entry(&parent, dir_entry.name, st, true),
+                Ok((st, sure)) => self.entry(&parent, dir_entry.name, st, true, sure),
                 // A name removed since the directory was read still lists, without attributes,
                 // instead of ending the reply early.
                 Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
@@ -2423,6 +2469,7 @@ impl FileSystem for PassthroughFs {
             | PermissionSemantics::LinuxSimplifiedFixedOwner => (mode & !(umask & 0o777), false),
         };
 
+        let asked = seconds();
         // Safe because this doesn't modify any memory and we check the return value. We don't
         // really check `flags` because if the kernel can't handle poorly specified flags then we
         // have much bigger problems.
@@ -2474,7 +2521,8 @@ impl FileSystem for PassthroughFs {
         if exact {
             self.retire(&folder, name);
         }
-        let entry = self.entry(&folder, name.to_bytes(), st, exact);
+        let sure = !renamed_since(&st, asked);
+        let entry = self.entry(&folder, name.to_bytes(), st, exact, sure);
 
         let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
         let data = inode_data(entry.inode).ok_or_else(ebadf)?;
@@ -2624,12 +2672,21 @@ impl FileSystem for PassthroughFs {
 
         // Has the guest cached nothing, there is nothing to compare.
         let cached = data.cached.lock().unwrap().version != Version::default();
-        let before = match cached {
+        let before = match cached || valid.contains(SetattrValid::IF_CTIME) {
             true => Some(istat(&ctx, self.cfg.ownership(), &ihandle, false).map_err(stale)?),
             false => None,
         };
+        let ctime = |st: &bindings::stat64| (st.st_ctime, st.st_ctime_nsec);
+        if let Some(before) = &before
+            && valid.contains(SetattrValid::IF_CTIME)
+            && ctime(before) != ctime(&attr)
+            && data.own(before) == 0
+        {
+            return Err(io::Error::from_raw_os_error(LINUX_ESTALE));
+        }
 
-        if valid.contains(SetattrValid::MODE) {
+        let has_mode = |st: &bindings::stat64| (st.st_mode ^ attr.st_mode) & 0o7777 == 0;
+        if valid.contains(SetattrValid::MODE) && !before.as_ref().is_some_and(has_mode) {
             set_stat(
                 &ctx,
                 self.cfg.semantics,
@@ -3618,6 +3675,7 @@ mod tests {
     use super::*;
     use crate::virtio::fs::read_only::PassthroughFsRo;
     use std::fs;
+    use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
 
     const CTX: Context = Context {
@@ -3678,6 +3736,65 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    /// Containers start and end while others look up files.
+    #[test]
+    fn watched_folders_change_while_files_are_looked_up() {
+        let _alone = watch::tests::CHANGES_ROOTS.lock().unwrap();
+        let share = Share::with_file("sought");
+        let st = fs::metadata(&share.dir).unwrap();
+        let root = BTreeMap::from([((st.dev() as i32, st.ino()), share.dir.clone())]);
+        let (tx, done) = std::sync::mpsc::channel();
+        let folders = tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                watch::set_roots(root.clone());
+                watch::set_roots(BTreeMap::new());
+            }
+            folders.send(()).unwrap();
+        });
+        std::thread::spawn(move || {
+            for _ in 0..20_000 {
+                share.fs.forget(CTX, share.inode("sought"), 1);
+            }
+            tx.send(()).unwrap();
+        });
+        for _ in 0..2 {
+            let waited = done.recv_timeout(Duration::from_secs(20));
+            waited.expect("one waits for the table of inodes, the other for the roots");
+        }
+    }
+
+    /// The host renames a file while the guest looks up its name.
+    #[test]
+    fn a_name_is_not_kept_with_the_date_of_its_rename() {
+        let share = Share::with_file("renamed");
+        let (old, new) = (share.dir.join("old"), share.dir.join("new"));
+        let mut met = 0;
+        for _ in 0..3_000 {
+            fs::write(&old, b"contents").unwrap();
+            let started = std::sync::Barrier::new(2);
+            let answer = std::thread::scope(|threads| {
+                let looks = threads.spawn(|| {
+                    started.wait();
+                    let look = || share.fs.lookup(CTX, fuse::ROOT_ID, c"old").ok();
+                    std::iter::from_fn(look).last()
+                });
+                started.wait();
+                fs::rename(&old, &new).unwrap();
+                looks.join().unwrap()
+            });
+            let st = fs::metadata(&new).unwrap();
+            let renamed = (st.ctime(), st.ctime_nsec());
+            if let Some(answer) = answer
+                && (answer.attr.st_ctime, answer.attr.st_ctime_nsec) == renamed
+            {
+                assert!(answer.entry_timeout.is_zero(), "the guest keeps a name that is gone");
+                met += 1;
+            }
+        }
+        println!("{met} answers had the old name and the date of the rename");
     }
 
     #[test]
@@ -3836,6 +3953,38 @@ mod tests {
         share.fs.do_release(inode, second).unwrap();
 
         assert!(shared.upgrade().is_none());
+    }
+
+    #[test]
+    fn a_change_by_name_fails_once_the_host_has_changed_the_file() {
+        let share = Share::with_file("before");
+        let mode = |name: &CStr| {
+            let entry = share.fs.lookup(CTX, fuse::ROOT_ID, name).unwrap();
+            entry.attr.st_mode as u32 & 0o777
+        };
+        let entry = share.fs.lookup(CTX, fuse::ROOT_ID, c"before").unwrap();
+        let chmod = |mode: u32, known: &bindings::stat64| {
+            let mut attr = *known;
+            attr.st_mode = mode as _;
+            let valid = SetattrValid::MODE | SetattrValid::IF_CTIME;
+            let result = share.fs.setattr(CTX, entry.inode, attr, None, valid);
+            result.map(|(st, _)| st).map_err(|e| e.raw_os_error())
+        };
+
+        // What the guest did itself does not count, also if it did not hear of the new time.
+        share.open(entry.inode, libc::O_RDONLY);
+        chmod(0o600, &entry.attr).unwrap();
+        let known = chmod(0o620, &entry.attr).unwrap();
+
+        // Its name may be another file's now.
+        fs::rename(share.dir.join("before"), share.dir.join("after")).unwrap();
+        assert_eq!(chmod(0o640, &known).unwrap_err(), Some(LINUX_ESTALE));
+        assert_eq!(mode(c"after"), 0o620);
+
+        // The guest looked, and still means this one.
+        let (known, _) = share.fs.do_getattr(&CTX, entry.inode).unwrap();
+        chmod(0o640, &known).unwrap();
+        assert_eq!(mode(c"after"), 0o640);
     }
 
     fn override_of(path: &CString) -> (Option<u32>, Option<u32>, Option<u32>) {

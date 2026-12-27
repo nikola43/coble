@@ -76,6 +76,36 @@ exits. The next `docker` command starts it again.
 | Start on demand | launchd socket activation | Built into macOS; replaces a supervisor process |
 | UI | Tauri 2, plain HTML/JS | No bundler and no framework to load |
 
+### Files that both sides change
+
+Linux remembers what it learned about the Mac's folders, and macOS reports changes to them. But it
+does so 10 ms late at best, and with all processors busy up to half a second. These rules make up for
+it:
+
+- **Whoever opens a file gets what is in it now**, also if the Mac has put another file in its place.
+  Linux asks for the file's state at every open, and looks the name up again if someone else changed
+  it. `chmod`, `touch`, `truncate` and `ln` ask the same way.
+- **A program that starts sees everything that happened before**, down to `stat` and to folders that
+  were swapped. With each request to Docker, Linux begins to doubt what it knows and asks the Mac
+  again for what is used. Coble then renames a file of its own. It comes last in the same stream of
+  reports, and when it is there, the doubt ends. Nothing has to wait for that.
+- **A program that already runs** can still see the old state in `stat`, or an old folder under a name
+  that now belongs to another, until macOS has reported it.
+- **A name counts only together with its date.** macOS finds a file by its name first and reads its
+  date after that. If someone renames the file in between, the answer is the old name with the new
+  date, and Linux, which goes by dates, would keep the wrong name for good. (Two programs that do
+  nothing else meet this in 8 of 10 renames.) So Coble asks twice about a file that changed within
+  the last two seconds, and Linux may keep the name only if both answers are the same.
+- **A program that watches files** (hot reload) is told of every change once. That also holds if
+  another program looks at the changed file before macOS has reported it, if only single files are
+  watched and not their folder, and after a rest, when Linux throws unused names out of its memory:
+  the names of watched files stay.
+
+`test/bothsides.py` checks what programs find, with thousands of random edits from both sides, and
+`test/events.py` what they are told, with 2,640 changes, most of them while another program reads
+everything. `make test-engine` runs three of the first and one of the second at the same time: that
+found what each of them alone did not.
+
 ### What this costs
 
 - **No Rosetta.** FEX does its job here. It needed more than ten fixes before Go, .NET, MySQL 5.7 and
@@ -140,6 +170,7 @@ All **[tested]** on the development Mac.
 | With Kubernetes on, the memory given back after a minute's rest returned at once: each missing page of a program brought up to 8 MB around it along | At rest only 16 KB around it are read. When work begins, it is 8 MB again, because programs start twice as fast with it. What returned nevertheless is not given back again | A cluster at rest with one nginx: 790 MB instead of 1,080, and a quarter less energy |
 | Docker's own programs lay in the image in packed blocks of 64 KB, and running them kept 64 KB for each page in use | Blocks of 16 KB | 11 MB less, for 2 MB more on the disk |
 | Removing a container's network makes the kernel wait twice until every processor has passed a safe point, and it first looked after 3 ms | It looks at once | `docker rm -f` of a running container: 50 ms instead of 67 |
+| In a network with IPv6, macOS asks for an IPv6 address of `web.coble.local` as well, and waits 5 s because nobody has one | The name has its IPv4 address in both spellings | A container opens by its name after 10 ms instead of 5 s |
 | Linux keeps what it knows about a folder of the Mac only while the Mac reports changes to it. The working folder of a container was entered before that began, and stayed unknown | It is recognised by its path later on | Looking at 20,000 files there a second time: 20 ms instead of 60 |
 | The kubelet asks Docker for all containers and images several times a second, and Docker works out the answer each time | The agent repeats Docker's last answer until Docker reports a change | Processor at rest with a cluster: 10 to 13 % of a core instead of 26, with the two rows above |
 
