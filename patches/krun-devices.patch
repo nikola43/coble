@@ -1670,7 +1670,7 @@
  };
  use super::super::bindings;
  use super::super::filesystem::{
-@@ -34,6 +37,7 @@
+@@ -34,10 +37,13 @@
  use super::super::fuse;
  use super::super::inode_alloc::InodeAllocator;
  use super::super::multikey::MultikeyBTreeMap;
@@ -1678,7 +1678,13 @@
  pub use super::super::{CachePolicy, PermissionSemantics};
  
  const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
-@@ -47,22 +51,198 @@
+ const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
++/// With this mask, guest/kernel.patch asks about a mounted folder that is no longer at its path.
++const ACCESS_IN_USE: u32 = 1 << 31;
+ 
+ const MACOS_XATTR_PREFIX: &[u8] = b"com.apple.";
+ 
+@@ -47,22 +53,198 @@
  type Handle = u64;
  
  #[derive(Clone, Copy, PartialOrd, Ord, PartialEq, Eq)]
@@ -1883,7 +1889,7 @@
  enum InodeHandle {
      Fd(RawFd),
      Path(CString),
-@@ -73,8 +253,129 @@
+@@ -73,8 +255,129 @@
      name: Box<[u8]>,
      type_: u8,
      may_have_override: bool,
@@ -2013,7 +2019,7 @@
  // Darwin packs the fields selected in attrlist at 4-byte alignment.
  #[repr(C, packed(4))]
  struct BulkDirEntry {
-@@ -102,16 +403,7 @@
+@@ -102,16 +405,7 @@
              offset_of!(Self, name).checked_add_signed(record.name.attr_dataoffset as isize)?;
          let name_end = name_start.checked_add(record.name.attr_length as usize)?;
          let name = CStr::from_bytes_until_nul(bytes.get(name_start..name_end)?).ok()?;
@@ -2031,7 +2037,7 @@
          // EF_NO_XATTRS is useful only when the filesystem actually returned the flags.
          const EF_NO_XATTRS: u64 = 0x00000002;
          let no_xattrs = (record.returned.forkattr & libc::ATTR_CMNEXT_EXT_FLAGS) != 0
-@@ -126,6 +418,7 @@
+@@ -126,6 +420,7 @@
                  name: name.to_bytes().into(),
                  type_,
                  may_have_override,
@@ -2039,7 +2045,7 @@
              },
              remaining,
          ))
-@@ -135,17 +428,46 @@
+@@ -135,17 +430,46 @@
  struct DirStream {
      entries: Vec<CachedDirEntry>,
      ready: bool,
@@ -2087,7 +2093,7 @@
          self.entries.get(offset as usize).map(|e| {
              (
                  DirEntry {
-@@ -155,13 +477,18 @@
+@@ -155,13 +479,18 @@
                      name: &e.name,
                  },
                  e.may_have_override,
@@ -2109,7 +2115,7 @@
                  return Ok(());
              }
              self.entries.clear();
-@@ -169,7 +496,7 @@
+@@ -169,7 +498,7 @@
          self.fill_readdir(fd, read_overrides)
      }
  
@@ -2118,7 +2124,7 @@
          // Darwin does not support mixing getattrlistbulk and readdir on one open stream.
          let fd = unsafe {
              libc::openat(
-@@ -182,7 +509,9 @@
+@@ -182,7 +511,9 @@
              return None;
          }
          let dir = unsafe { OwnedFd::from_raw_fd(fd) };
@@ -2129,7 +2135,7 @@
              bitmapcount: libc::ATTR_BIT_MAP_COUNT,
              reserved: 0,
              commonattr: libc::ATTR_CMN_RETURNED_ATTRS
-@@ -193,7 +522,8 @@
+@@ -193,7 +524,8 @@
              dirattr: 0,
              fileattr: libc::ATTR_FILE_DATALENGTH,
              forkattr: libc::ATTR_CMNEXT_EXT_FLAGS,
@@ -2139,7 +2145,7 @@
          #[repr(align(8))]
          struct Buffer([u8; 32 * 1024]);
          let mut buffer = Buffer([0; 32 * 1024]);
-@@ -204,7 +534,11 @@
+@@ -204,7 +536,11 @@
                      from_mut(&mut attrs).cast(),
                      buffer.0.as_mut_ptr().cast(),
                      buffer.0.len(),
@@ -2152,7 +2158,7 @@
                  )
              };
              match count {
-@@ -215,7 +549,19 @@
+@@ -215,7 +551,19 @@
  
              let mut bytes = buffer.0.as_slice();
              for _ in 0..count {
@@ -2173,7 +2179,7 @@
                  bytes = remaining;
                  if !matches!(&*entry.name, b"." | b"..") {
                      self.entries.push(entry);
-@@ -282,6 +628,7 @@
+@@ -282,6 +630,7 @@
                  name,
                  type_,
                  may_have_override,
@@ -2181,7 +2187,7 @@
              });
          }
  
-@@ -294,8 +641,81 @@
+@@ -294,8 +643,81 @@
      inode: Inode,
      file: Arc<RwLock<File>>,
      dirstream: Mutex<DirStream>,
@@ -2263,7 +2269,7 @@
  fn ebadf() -> io::Error {
      linux_error(io::Error::from_raw_os_error(libc::EBADF))
  }
-@@ -764,6 +1184,15 @@
+@@ -764,6 +1186,15 @@
              _ => Ownership::Requester,
          }
      }
@@ -2279,7 +2285,7 @@
  }
  
  impl Default for Config {
-@@ -790,7 +1219,7 @@
+@@ -790,7 +1221,7 @@
  /// directory ends up as the root of the file system process. One way to accomplish this is via a
  /// combination of mount namespaces and the pivot_root system call.
  pub struct PassthroughFs {
@@ -2288,7 +2294,7 @@
      inode_alloc: Arc<InodeAllocator>,
  
      handles: RwLock<BTreeMap<Handle, Arc<HandleData>>>,
-@@ -833,8 +1262,10 @@
+@@ -833,8 +1264,10 @@
  
          unsafe { libc::close(fd) };
  
@@ -2300,7 +2306,7 @@
              inode_alloc,
  
              handles: RwLock::new(BTreeMap::new()),
-@@ -858,10 +1289,6 @@
+@@ -858,10 +1291,6 @@
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -2311,7 +2317,7 @@
          if supports_fd {
              let unlinked_fd = data.unlinked_fd.load(Ordering::Acquire);
              if unlinked_fd >= 0 {
-@@ -869,6 +1296,8 @@
+@@ -869,6 +1298,8 @@
              }
          }
  
@@ -2320,7 +2326,7 @@
          Ok(InodeHandle::Path(cstr))
      }
  
-@@ -886,13 +1315,7 @@
+@@ -886,13 +1317,7 @@
              .cloned()
              .ok_or_else(ebadf)?;
  
@@ -2335,7 +2341,7 @@
          debug!("name_to_path: path={}", cstr.to_string_lossy());
          Ok(cstr)
      }
-@@ -929,7 +1352,7 @@
+@@ -929,7 +1354,7 @@
              InodeHandle::Fd(fd) => unsafe { libc::dup(fd) },
          };
          if fd < 0 {
@@ -2344,7 +2350,7 @@
          }
  
          // Safe because we just opened this fd.
-@@ -942,23 +1365,17 @@
+@@ -942,23 +1367,17 @@
          handle: Handle,
          size: u32,
          mut offset: u64,
@@ -2371,7 +2377,7 @@
  
          let mut ds = data.dirstream.lock().unwrap();
  
-@@ -974,8 +1391,9 @@
+@@ -974,8 +1393,9 @@
  
          if !ds.ready {
              let read_overrides = matches!(self.cfg.ownership(), Ownership::Xattr);
@@ -2383,7 +2389,7 @@
                  if ds.entries.is_empty() {
                      return Err(e);
                  }
-@@ -987,11 +1405,32 @@
+@@ -987,11 +1407,32 @@
              ds.ready = true;
          }
  
@@ -2418,7 +2424,7 @@
                  Ok(size) => {
                      if size == 0 {
                          break;
-@@ -1048,15 +1487,52 @@
+@@ -1048,15 +1489,52 @@
          }
  
          let handle = self.next_handle.fetch_add(1, Ordering::Relaxed);
@@ -2478,7 +2484,7 @@
              CachePolicy::Never if !directory => OpenOptions::DIRECT_IO,
              CachePolicy::Always if directory => OpenOptions::CACHE_DIR,
              CachePolicy::Always => OpenOptions::KEEP_CACHE,
-@@ -1096,134 +1572,285 @@
+@@ -1096,134 +1574,285 @@
      }
  
      fn do_release(&self, inode: Inode, handle: Handle) -> io::Result<()> {
@@ -2850,7 +2856,7 @@
              }
              Err(linux_error(err))
          }
-@@ -1274,7 +1901,7 @@
+@@ -1274,7 +1903,7 @@
              }
  
              unsafe { libc::close(fd) };
@@ -2859,7 +2865,7 @@
          }
      }
  
-@@ -1313,7 +1940,7 @@
+@@ -1313,7 +1942,7 @@
              let ihandle = InodeHandle::Path(c_path);
              set_secctx(&ihandle, secctx, false)?
          };
@@ -2868,7 +2874,7 @@
      }
  
      fn parse_open_flags(&self, flags: i32) -> i32 {
-@@ -1489,6 +2116,7 @@
+@@ -1489,6 +2118,7 @@
                  == refcount
              {
                  if new_count == 0 {
@@ -2876,7 +2882,7 @@
                      // If we have unlinked this inode, we have opened a file descriptor to be
                      // able to operate on it without a path. Close it now.
                      let fd = data.unlinked_fd.load(Ordering::Acquire);
-@@ -1548,6 +2176,10 @@
+@@ -1548,6 +2178,10 @@
  
          let mut inodes = self.inodes.write().unwrap();
  
@@ -2887,7 +2893,7 @@
          // Not sure why the root inode gets a refcount of 2 but that's what libfuse does.
          inodes.insert(
              fuse::ROOT_ID,
-@@ -1555,14 +2187,7 @@
+@@ -1555,14 +2189,7 @@
                  ino: st.st_ino,
                  dev: st.st_dev,
              },
@@ -2903,7 +2909,7 @@
          );
  
          let mut opts = FsOptions::empty();
-@@ -1610,74 +2235,7 @@
+@@ -1610,74 +2237,7 @@
      }
  
      fn lookup(&self, ctx: Context, parent: Inode, name: &CStr) -> io::Result<Entry> {
@@ -2979,7 +2985,7 @@
      }
  
      fn forget(&self, _ctx: Context, inode: Inode, count: u64) {
-@@ -1733,6 +2291,7 @@
+@@ -1733,6 +2293,7 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::mkdir(c_path.as_ptr(), host_mode) };
          if res == 0 {
@@ -2987,7 +2993,7 @@
              let ihandle = InodeHandle::Path(c_path);
              // Set security context
              if let Some(secctx) = extensions.secctx {
-@@ -1749,14 +2308,14 @@
+@@ -1749,14 +2310,14 @@
                      Some(mode & !umask),
                  )?;
              }
@@ -3006,7 +3012,7 @@
      }
  
      fn readdir<F>(
-@@ -1777,7 +2336,8 @@
+@@ -1777,7 +2338,8 @@
              handle,
              size,
              offset,
@@ -3016,7 +3022,7 @@
                  if may_have_override {
                      if path.is_empty() {
                          path = self.name_to_path(inode, c"")?.into_bytes();
-@@ -1815,11 +2375,24 @@
+@@ -1815,11 +2377,24 @@
      where
          F: FnMut(DirEntry, Entry) -> io::Result<usize>,
      {
@@ -3046,7 +3052,7 @@
                  // A name removed since the directory was read still lists, without attributes,
                  // instead of ending the reply early.
                  Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
-@@ -1827,6 +2400,8 @@
+@@ -1827,6 +2402,8 @@
                  }
                  Err(e) => return Err(e),
              };
@@ -3055,7 +3061,7 @@
              dir_entry.type_ = u32::from(mode_to_dir_type(entry.attr.st_mode));
              let looked_up = entry.inode;
              match add_entry(dir_entry, entry) {
-@@ -1894,6 +2469,7 @@
+@@ -1894,6 +2471,7 @@
              | PermissionSemantics::LinuxSimplifiedFixedOwner => (mode & !(umask & 0o777), false),
          };
  
@@ -3063,7 +3069,7 @@
          // Safe because this doesn't modify any memory and we check the return value. We don't
          // really check `flags` because if the kernel can't handle poorly specified flags then we
          // have much bigger problems.
-@@ -1905,7 +2481,7 @@
+@@ -1905,7 +2483,7 @@
              )
          };
          if fd < 0 {
@@ -3072,7 +3078,7 @@
          }
          let ihandle = InodeHandle::Fd(fd);
  
-@@ -1938,29 +2514,36 @@
+@@ -1938,29 +2516,36 @@
          // Safe because we just opened this fd.
          let file = Arc::new(RwLock::new(unsafe { File::from_raw_fd(fd) }));
  
@@ -3120,7 +3126,7 @@
      }
  
      fn read<W: io::Write + ZeroCopyWriter>(
-@@ -1975,14 +2558,7 @@
+@@ -1975,14 +2560,7 @@
          _flags: u32,
      ) -> io::Result<usize> {
          debug!("read: {inode:?}");
@@ -3136,7 +3142,7 @@
  
          // This is safe because write_from uses preadv64, so the underlying file descriptor
          // offset is not affected by this operation.
-@@ -2003,16 +2579,10 @@
+@@ -2003,16 +2581,10 @@
          kill_priv: bool,
          flags: u32,
      ) -> io::Result<usize> {
@@ -3155,7 +3161,7 @@
          // macOS ignores `O_APPEND` for positioned writes, so the writeback of a shared
          // mapping lands at its offset like it should. The guest's own appends must land
          // after anything the host appended in the meantime, though, so send them through
-@@ -2051,6 +2621,15 @@
+@@ -2051,6 +2623,15 @@
              }
          }
  
@@ -3171,7 +3177,7 @@
          result
      }
  
-@@ -2072,23 +2651,42 @@
+@@ -2072,23 +2653,42 @@
          valid: SetattrValid,
      ) -> io::Result<(bindings::stat64, Duration)> {
          // If we have a handle then use it otherwise get a new fd from the inode.
@@ -3226,7 +3232,7 @@
              set_stat(
                  &ctx,
                  self.cfg.semantics,
-@@ -2096,7 +2694,8 @@
+@@ -2096,7 +2696,8 @@
                  None,
                  None,
                  Some(attr.st_mode as u32),
@@ -3236,7 +3242,7 @@
          }
  
          if valid.intersects(SetattrValid::UID | SetattrValid::GID) {
-@@ -2214,21 +2813,29 @@
+@@ -2214,21 +2815,29 @@
              }
  
              // Safe because this doesn't modify any memory and we check the return value.
@@ -3274,7 +3280,7 @@
      }
  
      fn rename(
-@@ -2256,6 +2863,9 @@
+@@ -2256,6 +2865,9 @@
  
          let old_cpath = self.name_to_path(olddir, oldname)?;
          let new_cpath = self.name_to_path(newdir, newname)?;
@@ -3284,7 +3290,7 @@
  
          // macOS addresses inodes by their volfs path ("/.vol/{dev}/{ino}"),
          // which only resolves while the inode still has a directory entry. A
-@@ -2270,44 +2880,31 @@
+@@ -2270,44 +2882,31 @@
          // it *before* the rename, while its entry still exists. RENAME_SWAP
          // keeps both inodes linked and RENAME_EXCL never overwrites, so skip
          // those; best-effort otherwise (a non-overwriting rename finds nothing).
@@ -3342,7 +3348,7 @@
  
              if ((flags as i32) & bindings::LINUX_RENAME_WHITEOUT) != 0 {
                  let (host_mode, complete) = match self.cfg.semantics {
-@@ -2343,12 +2940,17 @@
+@@ -2343,12 +2942,17 @@
                  }
              }
  
@@ -3362,7 +3368,7 @@
                  // The rename failed; nothing was overwritten. Drop the fd.
                  unsafe { libc::close(fd) };
              }
-@@ -2366,6 +2968,7 @@
+@@ -2366,6 +2970,7 @@
          umask: u32,
          extensions: Extensions,
      ) -> io::Result<Entry> {
@@ -3370,7 +3376,7 @@
          match self.cfg.semantics {
              PermissionSemantics::LinuxComplete => {
                  self.mknod_complete(ctx, parent, name, mode, rdev, umask, extensions)
-@@ -2393,9 +2996,16 @@
+@@ -2393,9 +2998,16 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::link(orig_c_path.as_ptr(), link_c_path.as_ptr()) };
          if res == 0 {
@@ -3389,7 +3395,7 @@
          }
      }
  
-@@ -2412,6 +3022,7 @@
+@@ -2412,6 +3024,7 @@
          // Safe because this doesn't modify any memory and we check the return value.
          let res = unsafe { libc::symlink(linkname.as_ptr(), c_path.as_ptr()) };
          if res == 0 {
@@ -3397,7 +3403,7 @@
              let ihandle = InodeHandle::Path(c_path);
  
              // Set security context
-@@ -2419,7 +3030,7 @@
+@@ -2419,7 +3032,7 @@
                  set_secctx(&ihandle, secctx, true)?
              };
  
@@ -3406,7 +3412,7 @@
              if matches!(self.cfg.semantics, PermissionSemantics::LinuxComplete) {
                  let mode = libc::S_IFLNK | 0o777;
                  set_stat(
-@@ -2436,7 +3047,7 @@
+@@ -2436,7 +3049,7 @@
              }
              Ok(entry)
          } else {
@@ -3415,7 +3421,7 @@
          }
      }
  
-@@ -2456,46 +3067,13 @@
+@@ -2456,46 +3069,13 @@
              },
          };
          if res < 0 {
@@ -3463,7 +3469,7 @@
      fn fsync(
          &self,
          _ctx: Context,
-@@ -2503,14 +3081,7 @@
+@@ -2503,14 +3083,7 @@
          _datasync: bool,
          handle: Handle,
      ) -> io::Result<()> {
@@ -3479,7 +3485,25 @@
  
          let fd = data.file.write().unwrap().as_raw_fd();
  
-@@ -2647,6 +3218,7 @@
+@@ -2535,6 +3108,17 @@
+     }
+ 
+     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
++        if mask == ACCESS_IN_USE {
++            let deleted = io::Error::from_raw_os_error(LINUX_ESTALE);
++            let InodeHandle::Path(number) = self.inode_to_handle(inode, true)? else {
++                return Err(deleted);
++            };
++            let path = watch::path_of(&number).map_err(|err| stale(linux_error(err)))?;
++            // Finder and editors move what they delete to the trash.
++            let in_trash = path.iter().any(|name| name == ".Trash" || name == ".Trashes");
++            return if in_trash { Err(deleted) } else { Ok(()) };
++        }
++
+         let st = match self.inode_to_handle(inode, true)? {
+             InodeHandle::Path(c_path) => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
+             InodeHandle::Fd(fd) => fstat(&ctx, self.cfg.ownership(), fd, false)?,
+@@ -2647,6 +3231,7 @@
          };
  
          if res == 0 {
@@ -3487,7 +3511,7 @@
              Ok(())
          } else {
              Err(linux_error(io::Error::last_os_error()))
-@@ -2821,6 +3393,7 @@
+@@ -2821,6 +3406,7 @@
              InodeHandle::Fd(fd) => unsafe { libc::fremovexattr(fd, name.as_ptr(), 0) },
          };
          if res == 0 {
@@ -3495,7 +3519,7 @@
              Ok(())
          } else {
              Err(linux_error(io::Error::last_os_error()))
-@@ -2836,14 +3409,8 @@
+@@ -2836,14 +3422,8 @@
          offset: u64,
          length: u64,
      ) -> io::Result<()> {
@@ -3512,7 +3536,7 @@
  
          let fd = data.file.write().unwrap().as_raw_fd();
  
-@@ -2930,14 +3497,7 @@
+@@ -2930,14 +3510,7 @@
          offset: u64,
          whence: u32,
      ) -> io::Result<u64> {
@@ -3528,7 +3552,7 @@
  
          // SEEK_DATA and SEEK_HOLE have slightly different semantics
          // in Linux vs. macOS, which means we can't support them.
-@@ -3115,6 +3675,7 @@
+@@ -3115,6 +3688,7 @@
      use super::*;
      use crate::virtio::fs::read_only::PassthroughFsRo;
      use std::fs;
@@ -3536,7 +3560,7 @@
      use std::path::PathBuf;
  
      const CTX: Context = Context {
-@@ -3177,7 +3738,66 @@
+@@ -3177,7 +3751,66 @@
          }
      }
  
@@ -3603,7 +3627,7 @@
      fn read_only_share_lists_existing_special_files() {
          let share = Share::with_file("data");
          File::create(share.dir.join("empty")).unwrap();
-@@ -3333,6 +3953,38 @@
+@@ -3333,6 +3966,38 @@
          share.fs.do_release(inode, second).unwrap();
  
          assert!(shared.upgrade().is_none());
@@ -3644,7 +3668,7 @@
      fn override_of(path: &CString) -> (Option<u32>, Option<u32>, Option<u32>) {
 --- krun-devices/src/virtio/fs/macos/watch.rs
 +++ krun-devices/src/virtio/fs/macos/watch.rs
-@@ -0,0 +1,117 @@
+@@ -0,0 +1,152 @@
 +// Changed for Coble: see patches/krun-devices.patch.
 +
 +//! Folders whose changes the embedder follows, for example with FSEvents, and passes on to the
@@ -3653,6 +3677,7 @@
 +use std::collections::{BTreeMap, BTreeSet};
 +use std::ffi::{CStr, OsStr};
 +use std::fs::File;
++use std::io;
 +use std::os::fd::AsRawFd;
 +use std::os::unix::ffi::OsStrExt;
 +use std::path::{Path, PathBuf};
@@ -3689,10 +3714,14 @@
 +    }
 +}
 +
-+/// Whether the guest may have cached something in this folder. Counts as noticing a change, so
-+/// call it for every change before passing it on.
++/// Whether the guest may have cached something in this folder, or watches it. Counts as noticing a
++/// change, so call it for every change before passing it on.
 +pub fn changed_in(dev: i32, ino: u64) -> bool {
 +    CHANGES.fetch_add(1, Ordering::AcqRel);
++    // One that was deleted and made again is mounted before the guest has looked at it.
++    if is_root(dev, ino) {
++        return true;
++    }
 +    let key = InodeAltKey { ino, dev };
 +    let shares = SHARES.read().unwrap();
 +    let mut shares = shares.iter().filter_map(Weak::upgrade);
@@ -3723,6 +3752,36 @@
 +    };
 +    let path = Path::new(OsStr::from_bytes(path.to_bytes()));
 +    res == 0 && roots.any(|(_, root)| path.starts_with(root))
++}
++
++/// Where a file is now. macOS answers this also for what others must not open, as in the trash.
++pub(super) fn path_of(number: &CStr) -> io::Result<PathBuf> {
++    let mut wanted = libc::attrlist {
++        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
++        reserved: 0,
++        commonattr: libc::ATTR_CMN_FULLPATH,
++        volattr: 0,
++        dirattr: 0,
++        fileattr: 0,
++        forkattr: 0,
++    };
++    // The size of it all, where the path is, its length, the path.
++    let mut answer = [0u8; 12 + libc::PATH_MAX as usize];
++    // Safe because the call writes at most that many bytes, and all of these live longer.
++    let res = unsafe {
++        libc::getattrlist(
++            number.as_ptr(),
++            (&raw mut wanted).cast(),
++            answer.as_mut_ptr().cast(),
++            answer.len(),
++            0,
++        )
++    };
++    if res < 0 {
++        return Err(io::Error::last_os_error());
++    }
++    let path = CStr::from_bytes_until_nul(&answer[12..]).map_err(io::Error::other)?;
++    Ok(Path::new(OsStr::from_bytes(path.to_bytes())).into())
 +}
 +
 +pub(super) fn add_share(inodes: Weak<Inodes>) {

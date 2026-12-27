@@ -34,8 +34,8 @@ test-engine:                 ## Everything that needs the running engine
 	test/mounts.sh
 	python3 test/ports.py
 	python3 test/listing.py
-	@echo "changes from both sides, four programs at a time"  # together they found what each alone did not
-	@for t in "bothsides 20" "bothsides 20" "bothsides 20" events; do \
+	@echo "changes from both sides, five programs at a time"  # together they found what each alone did not
+	@for t in "bothsides 20" "bothsides 20" "bothsides 20" events replaced; do \
 	  set -- $$t; python3 test/$$1.py $$2 & pids="$$pids $$!"; done; \
 	  for p in $$pids; do wait $$p || bad=1; done; exit $$bad
 	python3 test/kubelet.py

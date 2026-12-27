@@ -42,6 +42,8 @@ pub use super::super::{CachePolicy, PermissionSemantics};
 
 const XATTR_KEY: &[u8] = b"user.containers.override_stat\0";
 const SECURITY_CAPABILITY: &[u8] = b"security.capability\0";
+/// With this mask, guest/kernel.patch asks about a mounted folder that is no longer at its path.
+const ACCESS_IN_USE: u32 = 1 << 31;
 
 const MACOS_XATTR_PREFIX: &[u8] = b"com.apple.";
 
@@ -3106,6 +3108,17 @@ impl FileSystem for PassthroughFs {
     }
 
     fn access(&self, ctx: Context, inode: Inode, mask: u32) -> io::Result<()> {
+        if mask == ACCESS_IN_USE {
+            let deleted = io::Error::from_raw_os_error(LINUX_ESTALE);
+            let InodeHandle::Path(number) = self.inode_to_handle(inode, true)? else {
+                return Err(deleted);
+            };
+            let path = watch::path_of(&number).map_err(|err| stale(linux_error(err)))?;
+            // Finder and editors move what they delete to the trash.
+            let in_trash = path.iter().any(|name| name == ".Trash" || name == ".Trashes");
+            return if in_trash { Err(deleted) } else { Ok(()) };
+        }
+
         let st = match self.inode_to_handle(inode, true)? {
             InodeHandle::Path(c_path) => lstat(&ctx, self.cfg.ownership(), &c_path, false)?,
             InodeHandle::Fd(fd) => fstat(&ctx, self.cfg.ownership(), fd, false)?,

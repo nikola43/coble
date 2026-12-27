@@ -279,8 +279,9 @@ process. For anything else that fails, try `"amd64": "qemu"`, which is about sev
 
 - No USB devices in containers, no GPU.
 - No BTF and kprobes in the kernel: `bpftrace`, Cilium and Tetragon don't work.
-- If a program on the Mac replaces a **single mounted file** (most editors do when they save), the
-  container gets "Stale file handle" until it restarts. Mount the folder instead.
+- A mounted folder that is **moved** on the Mac stays mounted where it went, so that a database does
+  not lose its files on the way. One that was deleted (or put in the trash) and made again is replaced
+  at once, but volumes that were mounted *inside* it are gone until the container restarts.
 - A program that is already running can see a change of the Mac about 20 ms late with `stat`, or when
   the Mac swaps a whole folder for another: longer while the Mac is very busy, and up to a second for
   a file that a Mac program keeps open for writing. Apart from that, whoever opens a file gets what

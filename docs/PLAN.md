@@ -96,15 +96,24 @@ it:
   date, and Linux, which goes by dates, would keep the wrong name for good. (Two programs that do
   nothing else meet this in 8 of 10 renames.) So Coble asks twice about a file that changed within
   the last two seconds, and Linux may keep the name only if both answers are the same.
+- **A mount shows what is at its path now.** On Linux, a mount belongs to one file or folder, and
+  goes on with it when others put a new one in its place. But most editors replace a file when they
+  save, and builds delete their folder and make it again. Here the mount remembers its path and moves
+  on to the new file or folder, together with the programs that watch it or are in it. A folder that
+  was only moved away stays mounted, since a database may be using it. A symlink is never followed:
+  otherwise a container could put one there and get out of its folder.
+- **Whoever has a file open keeps it** when the Mac replaces or deletes it, as on Linux. A small file
+  that is cached as a whole is opened without asking the Mac, so the Mac opens it before its cached
+  pages are dropped. If it is already gone there, the pages stay.
 - **A program that watches files** (hot reload) is told of every change once. That also holds if
   another program looks at the changed file before macOS has reported it, if only single files are
   watched and not their folder, and after a rest, when Linux throws unused names out of its memory:
   the names of watched files stay.
 
-`test/bothsides.py` checks what programs find, with thousands of random edits from both sides, and
+`test/bothsides.py` checks what programs find, with thousands of random edits from both sides,
 `test/events.py` what they are told, with 2,640 changes, most of them while another program reads
-everything. `make test-engine` runs three of the first and one of the second at the same time: that
-found what each of them alone did not.
+everything, and `test/replaced.py` what becomes of mounts. `make test-engine` runs three of the first
+and one of each other at the same time: that found what each of them alone did not.
 
 ### What this costs
 

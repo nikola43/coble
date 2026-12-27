@@ -1,4 +1,4 @@
-//! Hot reload and long caches. Follows changes on the Mac below the folders that running
+//! Hot reload and long caches. Follows changes on the Mac to the files and folders that running
 //! containers have mounted, and tells the guest about each one: its kernel drops what it cached
 //! for the file and wakes inotify watchers. Changes made by the guest itself are not reported.
 //!
@@ -31,6 +31,19 @@ static QUEUE: OnceLock<mpsc::Sender<Vec<u8>>> = OnceLock::new();
 static LOST: AtomicBool = AtomicBool::new(false);
 /// No path: anything may have changed.
 const EVERYTHING: &[u8] = b"0 \0";
+
+/// What is mounted and watched.
+static ROOTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Tells the file server which folders it can rely on. It knows them by number, and a folder that
+/// was deleted and made again has a new one.
+fn number_roots(roots: &[PathBuf]) {
+    let number = |p: &PathBuf| {
+        let m = fs::metadata(p).ok().filter(fs::Metadata::is_dir)?;
+        Some(((m.dev() as i32, m.ino()), p.clone()))
+    };
+    set_roots(roots.iter().filter_map(number).collect());
+}
 
 /// Every stream watches this folder as well. It has one file, whose name is the last mark.
 static MARKS_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -139,20 +152,25 @@ fn queue(batch: Vec<u8>) {
     }
 }
 
-/// A stream for each mounted folder. One for all of them would have to be replaced whenever a
-/// container starts, and macOS loses the last few milliseconds of events then.
+/// A stream for each mounted file or folder. One for all of them would have to be replaced whenever
+/// a container starts, and macOS loses the last few milliseconds of events then.
 #[derive(Default)]
 pub struct Watcher(BTreeMap<PathBuf, Stream>);
 
 impl Watcher {
-    /// Follows exactly these mounted folders from now on. Sources outside the shares, such as the
-    /// engine's socket, are the guest's own files.
+    /// Follows exactly these mounts from now on. Sources outside the shares, such as the engine's
+    /// socket, are the guest's own files.
     pub fn set<'a>(&mut self, sources: impl Iterator<Item = &'a PathBuf>, shares: &[String]) {
         let shared = |p: &Path| shares.iter().any(|s| p.starts_with(s));
         // Changes that others make to a network drive are never reported.
+        let local = |p: &Path| disk(p) & libc::MNT_LOCAL != 0;
+        // A build may have deleted its folder just now, to make it again.
         let roots: BTreeSet<_> = sources
-            .filter_map(|p| fs::canonicalize(p).ok())
-            .filter(|p| shared(p) && p.is_dir() && disk(p) & libc::MNT_LOCAL != 0)
+            .map(|p| fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+            .filter(|p| {
+                let new = || shared(p) && (p.is_dir() || p.is_file()) && local(p);
+                self.0.contains_key(p) || new()
+            })
             .collect();
         if self.0.keys().eq(&roots) {
             return;
@@ -169,18 +187,17 @@ impl Watcher {
             }
         }
         // The file server relies on a stream only after it started, and no longer when it ends.
-        let known = |p: &PathBuf| {
-            let m = fs::metadata(p).ok()?;
-            Some(((m.dev() as i32, m.ino()), p.clone()))
-        };
-        let watched = self.0.keys().filter(|root| roots.contains(*root));
-        set_roots(watched.filter_map(known).collect());
+        let mut watched = ROOTS.lock().unwrap();
+        *watched = self.0.keys().cloned().collect();
+        watched.retain(|root| roots.contains(root));
+        number_roots(&watched);
+        drop(watched);
         let before = self.0.len();
         self.0.retain(|root, _| roots.contains(root));
         if self.0.len() < before {
             queue(EVERYTHING.to_vec());
         }
-        log::debug!("watching {} folders", self.0.len());
+        log::debug!("watching {} mounts", self.0.len());
     }
 }
 
@@ -302,17 +319,34 @@ extern "C" fn on_events(
         paths.iter().map(|p| CStr::from_ptr(*p)).zip(flags)
     };
     const OWN: u32 = 0x8_0000;
+    const FOLDER: u32 = 0x2_0000;
+    const NEW_OR_GONE: u32 = 0x100 | 0x200 | 0x800;
     let mut batch = Vec::new();
     let mut parent = (PathBuf::new(), false);
     let mut mark = None;
     for (path, flags) in events {
-        let Some(mask) = inotify_mask(*flags) else {
-            changed_in(0, 0);
-            batch.extend(EVERYTHING);
-            continue;
-        };
         let path = Path::new(OsStr::from_bytes(path.to_bytes()));
+        let mask = match inotify_mask(*flags) {
+            Some(mask) => mask,
+            // The guest looks at what is there now. If it is another file, it says so itself.
+            None if path.is_file() => 0,
+            None => {
+                number_roots(&ROOTS.lock().unwrap());
+                changed_in(0, 0);
+                batch.extend(EVERYTHING);
+                continue;
+            }
+        };
         let Some(dir) = path.parent() else { continue };
+        // A mounted folder was deleted and made again. Only the first time counts as RootChanged.
+        let mut root = false;
+        if flags & FOLDER != 0 && flags & NEW_OR_GONE != 0 {
+            let roots = ROOTS.lock().unwrap();
+            root = roots.iter().any(|root| root == path);
+            if root {
+                number_roots(&roots);
+            }
+        }
         if flags & OWN != 0 {
             if MARKS_DIR.get().is_some_and(|marks| marks == dir) {
                 let n = path.file_name().and_then(OsStr::to_str);
@@ -324,10 +358,19 @@ extern "C" fn on_events(
             let known = |m: fs::Metadata| changed_in(m.dev() as i32, m.ino());
             // On exFAT and FAT, the file server does not know files by number.
             let known = fs::symlink_metadata(dir).is_ok_and(known);
-            parent = (dir.into(), known || disk(dir) & libc::MNT_DOVOLFS == 0);
+            // The folder of a mount comes first, as IN_DELETE: if it was made again, the mount has to
+            // move on before anyone is told what is in it.
+            let mounted = ROOTS.lock().unwrap().iter().any(|root| root == dir);
+            if mounted {
+                batch.extend(b"512 ");
+                batch.extend(dir.as_os_str().as_bytes());
+                batch.push(0);
+            }
+            let known = known || mounted || disk(dir) & libc::MNT_DOVOLFS == 0;
+            parent = (dir.into(), known);
         }
         // The guest has cached nothing, and watches nothing, in folders it never looked at.
-        if parent.1 {
+        if parent.1 || root {
             batch.extend(format!("{mask} ").as_bytes());
             batch.extend(path.as_os_str().as_bytes());
             batch.push(0);
@@ -341,7 +384,7 @@ extern "C" fn on_events(
     }
 }
 
-/// None if events were lost or a watched folder itself moved.
+/// None if events were lost, or if something else or nothing is at the path of a mount now.
 fn inotify_mask(flags: u32) -> Option<u32> {
     // MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped, RootChanged, Mount, Unmount
     if flags & 0xef != 0 {

@@ -79,7 +79,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  }
  
  static inline u64 fuse_dentry_time(const struct dentry *entry)
-@@ -296,7 +307,47 @@
+@@ -296,8 +307,48 @@
  		return get_jiffies_64() + timespec64_to_jiffies(&ts);
  	} else
  		return 0;
@@ -107,8 +107,8 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	const struct fuse_dentry *fd = entry->d_fsdata;
 +
 +	return fuse_fresh(fd->time, fd->learned);
-+}
-+
+ }
+ 
 +static u64 fuse_learned_from_now(void)
 +{
 +	return get_jiffies_64() + HZ / 50;
@@ -122,12 +122,13 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	if (!err)
 +		WRITE_ONCE(fuse_doubted, lag ? fuse_learned_from_now() : 0);
 +	return err;
- }
++}
 +module_param_call(host_lag, fuse_set_host_lag, NULL, NULL, 0200);
- 
++
  /*
   * Set dentry and possibly attribute timeouts from the lookup/mk*
-@@ -308,6 +359,52 @@
+  * replies
+@@ -308,6 +359,53 @@
  		fuse_time_to_jiffies(o->entry_valid, o->entry_valid_nsec));
  }
  
@@ -174,13 +175,14 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +
 +	if (get_fuse_conn_super(entry->d_sb)->caller_owns &&
 +	    !xchg(&fd->lost, true))
-+		fsnotify_inode(d_inode(entry), FS_DELETE_SELF);
++		fsnotify_inode(d_inode(entry), mnt_is_root(entry) ?
++			       FS_ATTRIB : FS_DELETE_SELF);
 +}
 +
  void fuse_invalidate_attr_mask(struct inode *inode, u32 mask)
  {
  	set_mask_bits(&get_fuse_inode(inode)->inval_mask, 0, mask);
-@@ -405,7 +502,7 @@
+@@ -405,7 +503,7 @@
  	inode = d_inode_rcu(entry);
  	if (inode && fuse_is_bad(inode))
  		goto invalid;
@@ -189,7 +191,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  		 (flags & (LOOKUP_EXCL | LOOKUP_REVAL | LOOKUP_RENAME_TARGET))) {
  		struct fuse_entry_out outarg;
  		FUSE_ARGS(args);
-@@ -440,6 +537,7 @@
+@@ -440,6 +538,7 @@
  			    (bool) IS_AUTOMOUNT(inode) != (bool) (outarg.attr.flags & FUSE_ATTR_SUBMOUNT)) {
  				fuse_chan_queue_forget(fm->fc->chan, forget,
  						  outarg.nodeid, 1);
@@ -197,7 +199,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  				goto invalid;
  			}
  			spin_lock(&fi->lock);
-@@ -449,6 +547,8 @@
+@@ -449,6 +548,8 @@
  		kfree(forget);
  		if (ret == -ENOMEM || ret == -EINTR)
  			goto out;
@@ -206,7 +208,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  		if (ret || fuse_invalid_attr(&outarg.attr) ||
  		    fuse_stale_inode(inode, outarg.generation, &outarg.attr))
  			goto invalid;
-@@ -457,7 +557,7 @@
+@@ -457,7 +558,7 @@
  		fuse_change_attributes(inode, &outarg.attr, NULL,
  				       ATTR_TIMEOUT(&outarg),
  				       attr_version);
@@ -215,7 +217,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	} else if (inode) {
  		fi = get_fuse_inode(inode);
  		if (flags & LOOKUP_RCU) {
-@@ -467,6 +567,7 @@
+@@ -467,6 +568,7 @@
  			fuse_advise_use_readdirplus(dir);
  		}
  	}
@@ -223,7 +225,72 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	ret = 1;
  out:
  	return ret;
-@@ -560,12 +661,13 @@
+@@ -474,8 +576,56 @@
+ invalid:
+ 	ret = 0;
+ 	goto out;
++}
++
++#define FUSE_ACCESS_IN_USE	(1U << 31)
++
++/*
++ * A folder that is no longer at its path may only have been moved, and still be
++ * in use as a whole, as that of a database. For the host, one in the trash is
++ * deleted as well.
++ */
++static bool fuse_dir_deleted(struct inode *inode)
++{
++	struct fuse_access_in inarg = { .mask = FUSE_ACCESS_IN_USE };
++	FUSE_ARGS(args);
++
++	args.opcode = FUSE_ACCESS;
++	args.nodeid = get_node_id(inode);
++	args.in_numargs = 1;
++	args.in_args[0].size = sizeof(inarg);
++	args.in_args[0].value = &inarg;
++	return fuse_simple_request(get_fuse_mount(inode), &args) == -ESTALE;
+ }
+ 
++/* Whether a mounted file or folder is still what the host has at that path. */
++static int fuse_dentry_mounted(struct dentry *root, unsigned int flags)
++{
++	struct name_snapshot name;
++	struct dentry *parent;
++	int ret = 0;
++
++	if (!get_fuse_conn_super(root->d_sb)->caller_owns)
++		return 1;
++	if (!d_unhashed(root) && fuse_dentry_fresh(root) &&
++	    !(flags & LOOKUP_REVAL)) {
++		current->found_name = root;
++		return 1;
++	}
++	if (flags & LOOKUP_RCU)
++		return -ECHILD;
++
++	if (!d_unhashed(root)) {
++		parent = dget_parent(root);
++		take_dentry_name_snapshot(&name, root);
++		ret = fuse_dentry_revalidate(d_inode(parent), &name.name, root,
++					     flags);
++		release_dentry_name_snapshot(&name);
++		dput(parent);
++	}
++	return ret || (d_is_dir(root) && !fuse_dir_deleted(d_inode(root)));
++}
++
+ static int fuse_dentry_init(struct dentry *dentry)
+ {
+ 	struct fuse_dentry *fd;
+@@ -541,6 +691,7 @@
+ 	.d_init		= fuse_dentry_init,
+ 	.d_release	= fuse_dentry_release,
+ 	.d_automount	= fuse_dentry_automount,
++	.d_mounted	= fuse_dentry_mounted,
+ };
+ 
+ int fuse_valid_type(int m)
+@@ -560,12 +711,13 @@
  }
  
  int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name,
@@ -239,7 +306,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	int err;
  
  	*inode = NULL;
-@@ -579,7 +681,6 @@
+@@ -579,7 +731,6 @@
  	if (!forget)
  		goto out;
  
@@ -247,7 +314,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	evict_ctr = fuse_get_evict_ctr(fm->fc);
  
  	fuse_lookup_init(&args, nodeid, name, outarg);
-@@ -622,16 +723,22 @@
+@@ -622,16 +773,22 @@
  	int err, epoch;
  	bool outarg_valid = true;
  	bool locked;
@@ -271,7 +338,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	fuse_unlock_inode(dir, locked);
  	if (err == -ENOENT) {
  		outarg_valid = false;
-@@ -646,6 +753,8 @@
+@@ -646,6 +803,8 @@
  
  	/* Set before the dentry is visible, or a racing lookup invalidates it */
  	fuse_dentry_set_epoch(entry, epoch);
@@ -280,7 +347,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	newent = d_splice_alias(inode, entry);
  	err = PTR_ERR(newent);
  	if (IS_ERR(newent))
-@@ -654,14 +763,18 @@
+@@ -654,14 +813,18 @@
  	if (newent) {
  		entry = newent;
  		fuse_dentry_set_epoch(entry, epoch);
@@ -300,7 +367,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	return newent;
  
   out_iput:
-@@ -911,7 +1024,10 @@
+@@ -911,7 +1074,10 @@
  	}
  	kfree(forget);
  	fuse_dentry_set_epoch(entry, epoch);
@@ -312,10 +379,20 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	fuse_change_entry_timeout(entry, &outentry);
  	fuse_dir_changed(dir);
  	err = generic_file_open(inode, file);
-@@ -951,6 +1067,19 @@
+@@ -926,7 +1092,7 @@
+ 		if (fm->fc->atomic_o_trunc && trunc)
+ 			truncate_pagecache(inode, 0);
+ 		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
+-			invalidate_inode_pages2(inode->i_mapping);
++			fuse_drop_pages(inode);
+ 	}
+ 	return err;
+ 
+@@ -950,6 +1116,19 @@
+ 
  	if (fuse_is_bad(dir))
  		return -EIO;
- 
++
 +	/* Most files that a program wants to create are new. Try before asking. */
 +	if (d_in_lookup(entry) && fc->caller_owns && !fc->no_create &&
 +	    flags & O_CREAT) {
@@ -328,11 +405,10 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +			return err;
 +		file->f_mode &= ~FMODE_CREATED;
 +	}
-+
+ 
  	if (d_in_lookup(entry)) {
  		struct dentry *res = fuse_lookup(dir, entry, 0);
- 		if (res || d_really_is_positive(entry))
-@@ -1215,6 +1344,7 @@
+@@ -1215,6 +1394,7 @@
  static int fuse_unlink(struct inode *dir, struct dentry *entry)
  {
  	int err;
@@ -340,7 +416,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	struct fuse_mount *fm = get_fuse_mount(dir);
  	FUSE_ARGS(args);
  
-@@ -1227,7 +1357,9 @@
+@@ -1227,7 +1407,9 @@
  	fuse_set_zero_arg0(&args);
  	args.in_args[1].size = entry->d_name.len + 1;
  	args.in_args[1].value = entry->d_name.name;
@@ -350,7 +426,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (!err) {
  		fuse_dir_changed(dir);
  		fuse_entry_unlinked(entry);
-@@ -1265,6 +1397,7 @@
+@@ -1265,6 +1447,7 @@
  			      unsigned int flags, int opcode, size_t argsize)
  {
  	int err;
@@ -358,7 +434,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	struct fuse_rename2_in inarg;
  	struct fuse_mount *fm = get_fuse_mount(olddir);
  	FUSE_ARGS(args);
-@@ -1281,7 +1414,9 @@
+@@ -1281,7 +1464,9 @@
  	args.in_args[1].value = oldent->d_name.name;
  	args.in_args[2].size = newent->d_name.len + 1;
  	args.in_args[2].value = newent->d_name.name;
@@ -368,21 +444,21 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (!err) {
  		/* ctime changes */
  		fuse_update_ctime(d_inode(oldent));
-@@ -1355,6 +1490,13 @@
- 
+@@ -1356,6 +1541,13 @@
  	if (fm->fc->no_link)
  		goto out;
-+
+ 
 +	/* The new name would stay with the wrong file. */
 +	if (fm->fc->caller_owns && S_ISREG(inode->i_mode)) {
 +		err = fuse_refresh(entry);
 +		if (err)
 +			return err;
 +	}
- 
++
  	memset(&inarg, 0, sizeof(inarg));
  	inarg.oldnodeid = get_node_id(inode);
-@@ -1567,7 +1709,7 @@
+ 	args.opcode = FUSE_LINK;
+@@ -1567,7 +1759,7 @@
  	else if (request_mask & inval_mask & ~cache_mask)
  		sync = true;
  	else
@@ -391,7 +467,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  
  	if (sync) {
  		forget_all_cached_acls(inode);
-@@ -1591,11 +1733,88 @@
+@@ -1591,14 +1783,100 @@
  			stat->btime = fi->i_btime;
  			stat->result_mask |= STATX_BTIME;
  		}
@@ -477,13 +553,28 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	       fuse_check_name(entry);
 +}
 +
++/* Nobody else can change a file that the host has deleted. */
++static bool fuse_open_deleted(struct inode *inode, int err)
++{
++	return err == -ESTALE && S_ISREG(inode->i_mode) &&
++	       get_fuse_conn(inode)->caller_owns;
++}
++
  int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask)
  {
- 	return fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
-@@ -1753,6 +1972,24 @@
- 	return fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
+-	return fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
++	int err = fuse_update_get_attr(&nop_mnt_idmap, inode, file, NULL, mask, 0);
++
++	return fuse_open_deleted(inode, err) ? 0 : err;
  }
  
+ int fuse_reverse_inval_entry(struct fuse_conn *fc, u64 parent_nodeid,
+@@ -1751,6 +2029,24 @@
+ 
+ 	forget_all_cached_acls(inode);
+ 	return fuse_do_getattr(&nop_mnt_idmap, inode, NULL, NULL);
++}
++
 +/* generic_permission() for a caller that owns the inode */
 +static int fuse_owner_permission(struct inode *inode, int mask)
 +{
@@ -500,16 +591,13 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	    ns_capable(ns, CAP_DAC_READ_SEARCH))
 +		return 0;
 +	return ns_capable(ns, CAP_DAC_OVERRIDE) ? 0 : -EACCES;
-+}
-+
- /*
-  * Check permission.  The two basic access models of FUSE are:
-  *
-@@ -1778,6 +2015,15 @@
+ }
  
+ /*
+@@ -1779,6 +2075,15 @@
  	if (!fuse_allow_current_process(fc))
  		return -EACCES;
-+
+ 
 +	if (fc->caller_owns) {
 +		err = fuse_owner_permission(inode, mask);
 +		/* Only a refusal is worth asking for the current mode. */
@@ -518,10 +606,11 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +			      fuse_owner_permission(inode, mask);
 +		return err;
 +	}
- 
++
  	/*
  	 * If attributes are needed, refresh them before proceeding
-@@ -1788,7 +2034,7 @@
+ 	 */
+@@ -1788,7 +2093,7 @@
  		u32 perm_mask = STATX_MODE | STATX_UID | STATX_GID;
  
  		if (perm_mask & READ_ONCE(fi->inval_mask) ||
@@ -530,7 +619,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  			refreshed = true;
  
  			err = fuse_perm_getattr(inode, mask);
-@@ -1962,10 +2208,111 @@
+@@ -1962,10 +2267,119 @@
  	return err;
  }
  
@@ -597,8 +686,11 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	name = QSTR_LEN(change.name, strnlen(change.name, NAME_MAX));
 +	if (!name.len) {
 +		WRITE_ONCE(fuse_uncounted, fuse_learned_from_now());
++		/* Whoever is in there or watches does not come by the path again. */
++		mnt_follow_paths(dir->i_sb, NULL);
 +		return 0;
 +	}
++	change.name[name.len] = 0;
 +
 +	inode_lock_nested(dir, I_MUTEX_PARENT);
 +	fuse_outdate(dir);
@@ -613,17 +705,22 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
 +	if (was) {
 +		fuse_outdate(was);
 +		if (S_ISREG(was->i_mode) && change.mask & FS_MODIFY)
-+			invalidate_inode_pages2(was->i_mapping);
++			fuse_drop_pages(was);
 +	}
 +
-+	if (fsnotify_sb_has_watchers(dir->i_sb)) {
++	if (fsnotify_sb_has_watchers(dir->i_sb) ||
++	    (!IS_ERR_OR_NULL(old) && mnt_is_root(old))) {
 +		entry = lookup_noperm_unlocked(&name, parent);
 +		if (!IS_ERR(entry)) {
 +			if (was && was != d_inode(entry))
 +				fuse_name_lost(old);
++			if (change.mask & (FS_CREATE | FS_DELETE))
++				mnt_follow_paths(dir->i_sb, change.name);
 +			fuse_host_change_notify(dir, entry, was, change.mask);
 +			dput(entry);
 +		}
++	} else if (change.mask & (FS_CREATE | FS_DELETE)) {
++		mnt_follow_paths(dir->i_sb, change.name);
 +	}
 +	/* Kept until here, so that the lookup knows what the name meant. */
 +	if (!IS_ERR_OR_NULL(old))
@@ -642,7 +739,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  
  	/* FUSE_IOCTL_DIR only supported for API version >= 7.18 */
  	if (fc->minor < 18)
-@@ -2163,6 +2510,7 @@
+@@ -2163,6 +2577,7 @@
  	int err;
  	bool trust_local_cmtime = is_wb;
  	bool fault_blocked = false;
@@ -650,7 +747,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	u64 attr_version;
  
  	if (!fc->default_permissions)
-@@ -2230,6 +2578,22 @@
+@@ -2230,6 +2645,22 @@
  		struct fuse_file *ff = file->private_data;
  		inarg.valid |= FATTR_FH;
  		inarg.fh = ff->fh;
@@ -673,7 +770,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	}
  
  	/* Kill suid/sgid for non-directory chown unconditionally */
-@@ -2281,6 +2645,11 @@
+@@ -2281,6 +2712,11 @@
  		outarg.attr_valid = outarg.attr_valid_nsec = 0;
  	}
  
@@ -685,7 +782,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	fuse_change_attributes_common(inode, &outarg.attr, NULL,
  				      ATTR_TIMEOUT(&outarg),
  				      fuse_get_cache_mask(inode), 0);
-@@ -2299,6 +2668,9 @@
+@@ -2299,6 +2735,9 @@
  	 * Only call invalidate_inode_pages2() after removing
  	 * FUSE_NOWRITE, otherwise fuse_launder_folio() would deadlock.
  	 */
@@ -695,7 +792,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if ((is_truncate || !is_wb) &&
  	    S_ISREG(inode->i_mode) && oldsize != outarg.attr.size) {
  		if (outarg.attr.size > oldsize)
-@@ -2341,6 +2713,21 @@
+@@ -2341,6 +2780,21 @@
  	if (!fuse_allow_current_process(get_fuse_conn(inode)))
  		return -EACCES;
  
@@ -717,7 +814,7 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (attr->ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID)) {
  		attr->ia_valid &= ~(ATTR_KILL_SUID | ATTR_KILL_SGID |
  				    ATTR_MODE);
-@@ -2375,6 +2762,15 @@
+@@ -2375,6 +2829,15 @@
  		return 0;
  
  	ret = fuse_do_setattr(idmap, entry, attr, file);
@@ -733,6 +830,31 @@ diff --color -u -r a/fs/fuse/dir.c b/fs/fuse/dir.c
  	if (!ret) {
  		/*
  		 * If filesystem supports acls it may have updated acl xattrs in
+@@ -2396,6 +2859,7 @@
+ {
+ 	struct inode *inode = d_inode(path->dentry);
+ 	struct fuse_conn *fc = get_fuse_conn(inode);
++	int err;
+ 
+ 	if (fuse_is_bad(inode))
+ 		return -EIO;
+@@ -2413,7 +2877,15 @@
+ 		return -EACCES;
+ 	}
+ 
+-	return fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	err = fuse_update_get_attr(idmap, inode, NULL, stat, request_mask, flags);
++	/* Whoever came by the name looks it up again. */
++	if (fuse_open_deleted(inode, err) &&
++	    current->found_name != path->dentry) {
++		err = fuse_update_get_attr(idmap, inode, NULL, stat,
++					   request_mask, AT_STATX_DONT_SYNC);
++		stat->nlink = 0;
++	}
++	return err;
+ }
+ 
+ static const struct inode_operations fuse_dir_inode_operations = {
 diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 --- a/fs/fuse/file.c
 +++ b/fs/fuse/file.c
@@ -747,12 +869,10 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  			fuse_release_end(args, 0);
  		} else if (sync) {
  			fuse_simple_request(ff->fm, args);
-@@ -128,8 +130,115 @@
- 		}
- 		kfree(ff);
+@@ -130,6 +132,163 @@
  	}
-+}
-+
+ }
+ 
 +/* The server sends the same of the file that it opened. Any change renews it. */
 +static u32 fuse_ctime_hash(struct inode *inode)
 +{
@@ -779,18 +899,67 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +	       DIV_ROUND_UP(i_size_read(inode), PAGE_SIZE);
 +}
 +
++/*
++ * Has the server open the file for those who opened it without a handle. Returns
++ * 0 if the cached pages are out of date.
++ */
++static int fuse_pin(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_file *ff;
++	int keep;
++
++	if (READ_ONCE(fi->pin))
++		return 1;
++	ff = fuse_file_open(get_fuse_mount(inode), get_node_id(inode), O_RDONLY,
++			    false);
++	if (IS_ERR(ff))
++		return PTR_ERR(ff);
++	fuse_opened(inode, ff->open_flags);
++	keep = !!(ff->open_flags & FOPEN_KEEP_CACHE);
++
++	spin_lock(&fi->lock);
++	if (!fi->pin && atomic_read(&fi->local_opens))
++		swap(fi->pin, ff);
++	spin_unlock(&fi->lock);
++	if (ff)
++		fuse_sync_release(fi, ff, O_RDONLY);
++	return keep;
++}
++
 +static void fuse_open_work(struct work_struct *work)
 +{
 +	struct fuse_file *ff = container_of(to_delayed_work(work),
 +					    struct fuse_file, open_work);
-+	struct fuse_open_out out;
 +
-+	if (fuse_send_open(ff->fm, ff->nodeid, O_RDONLY, FUSE_OPEN, &out))
-+		return;
-+	fuse_opened(ff->local, out.open_flags);
-+	if (!(out.open_flags & FOPEN_KEEP_CACHE))
++	if (!fuse_pin(ff->local))
 +		invalidate_inode_pages2(ff->local->i_mapping);
-+	WRITE_ONCE(ff->fh, out.fh);
++}
++
++/*
++ * To be called instead of invalidate_inode_pages2(). If the host has deleted a
++ * file, its pages may be all that is left of it, and nobody else can change it.
++ */
++void fuse_drop_pages(struct inode *inode)
++{
++	if (S_ISREG(inode->i_mode) &&
++	    atomic_read(&get_fuse_inode(inode)->local_opens) &&
++	    fuse_pin(inode) < 0)
++		return;
++	invalidate_inode_pages2(inode->i_mapping);
++}
++
++static void fuse_close_local(struct inode *inode)
++{
++	struct fuse_inode *fi = get_fuse_inode(inode);
++	struct fuse_file *pin = NULL;
++
++	spin_lock(&fi->lock);
++	if (atomic_dec_and_test(&fi->local_opens))
++		swap(pin, fi->pin);
++	spin_unlock(&fi->lock);
++	if (pin)
++		fuse_sync_release(fi, pin, O_RDONLY);
 +}
 +
 +/*
@@ -798,7 +967,8 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 + * the knowledge that it has not changed, and a getattr costs much less than an
 + * open and a release. The server looks up the file by its node for whatever
 + * else is asked about it with handle 0. That fails once someone deletes the
-+ * file on the host, so the server does open a file that stays open.
++ * file on the host, so the server does open a file that stays open, or whose
++ * pages are dropped.
 + * Returns 1 if the file is open, and 0 if it takes a handle.
 + */
 +static int fuse_open_local(struct inode *inode, struct file *file)
@@ -833,10 +1003,10 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +	schedule_delayed_work(&ff->open_work, HZ);
 +	return 1;
 +no:
-+	atomic_dec(&fi->local_opens);
++	fuse_close_local(inode);
 +	return err;
- }
- 
++}
++
 +/*
 + * The server keeps a file that it has open usable when its last name goes. Make
 + * sure that it has this one open if someone here does.
@@ -863,7 +1033,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  struct fuse_file *fuse_file_open(struct fuse_mount *fm, u64 nodeid,
  				 unsigned int open_flags, bool isdir)
  {
-@@ -265,6 +374,17 @@
+@@ -265,6 +424,17 @@
  	if (err)
  		return err;
  
@@ -881,7 +1051,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	if (is_wb_truncate || dax_truncate)
  		inode_lock(inode);
  
-@@ -281,7 +401,14 @@
+@@ -281,7 +451,14 @@
  	err = fuse_do_open(fm, get_node_id(inode), file, false);
  	if (!err) {
  		ff = file->private_data;
@@ -891,13 +1061,22 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
 +			ff->open_flags &= FUSE_OPEN_OWN - 1;
 +			err = fuse_check_name(file->f_path.dentry);
 +			if (err)
-+				invalidate_inode_pages2(inode->i_mapping);
++				fuse_drop_pages(inode);
 +		}
 +		err = err ?: fuse_finish_open(inode, file);
  		if (err)
  			fuse_sync_release(fi, ff, file->f_flags);
  		else if (is_truncate)
-@@ -385,7 +512,8 @@
+@@ -294,7 +471,7 @@
+ 		if (is_truncate)
+ 			truncate_pagecache(inode, 0);
+ 		else if (!(ff->open_flags & FOPEN_KEEP_CACHE))
+-			invalidate_inode_pages2(inode->i_mapping);
++			fuse_drop_pages(inode);
+ 	}
+ out_unlock:
+ 	if (dax_truncate)
+@@ -385,7 +562,8 @@
  	 * before commencing with fs shutdown doesn't work if submounts are
  	 * used.
  	 */
@@ -907,7 +1086,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  void fuse_release_common(struct file *file, bool isdir)
-@@ -397,7 +525,13 @@
+@@ -397,7 +575,13 @@
  static int fuse_release(struct inode *inode, struct file *file)
  {
  	struct fuse_conn *fc = get_fuse_conn(inode);
@@ -915,13 +1094,13 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  
 +	if (ff->local) {
 +		cancel_delayed_work_sync(&ff->open_work);
-+		atomic_dec(&get_fuse_inode(inode)->local_opens);
++		fuse_close_local(inode);
 +	}
 +
  	/*
  	 * Dirty pages might remain despite write_inode_now() call from
  	 * fuse_flush() due to writes racing with the close.
-@@ -1124,13 +1258,21 @@
+@@ -1124,13 +1308,21 @@
  		.read_ctx = &data
  	};
  
@@ -944,7 +1123,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  static ssize_t fuse_cache_read_iter(struct kiocb *iocb, struct iov_iter *to)
-@@ -1261,6 +1403,18 @@
+@@ -1261,6 +1453,18 @@
  	if (!err && ia->write.out.size > count)
  		err = -EIO;
  
@@ -963,7 +1142,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  	for (i = 0; i < ap->num_folios; i++) {
  		struct folio *folio = ap->folios[i];
  
-@@ -1901,6 +2055,7 @@
+@@ -1901,6 +2105,7 @@
  				unsigned int flags)
  {
  	struct fuse_file *ff = in->private_data;
@@ -971,7 +1150,7 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  
  	/* FOPEN_DIRECT_IO overrides FOPEN_PASSTHROUGH */
  
-@@ -1908,8 +2063,10 @@
+@@ -1908,8 +2113,10 @@
  		return copy_splice_read(in, ppos, pipe, len, flags);
  	else if (fuse_file_passthrough(ff))
  		return fuse_passthrough_splice_read(in, ppos, pipe, len, flags);
@@ -984,21 +1163,23 @@ diff --color -u -r a/fs/fuse/file.c b/fs/fuse/file.c
  }
  
  static ssize_t fuse_splice_write(struct pipe_inode_info *pipe, struct file *out,
-@@ -3159,6 +3316,7 @@
+@@ -3159,6 +3366,8 @@
  	INIT_LIST_HEAD(&fi->queued_writes);
  	fi->writectr = 0;
  	fi->iocachectr = 0;
 +	atomic_set(&fi->local_opens, 0);
++	fi->pin = NULL;
  	init_waitqueue_head(&fi->page_waitq);
  	init_waitqueue_head(&fi->direct_io_waitq);
  
 diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
 --- a/fs/fuse/fuse_i.h
 +++ b/fs/fuse/fuse_i.h
-@@ -118,6 +118,15 @@
+@@ -117,6 +117,15 @@
+ 
  	/** @i_time: Time in jiffies until the file attributes are valid */
  	u64 i_time;
- 
++
 +	/** @learned: When the host told them, in jiffies */
 +	u64 learned;
 +
@@ -1007,21 +1188,23 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
 +	 * if someone else has changed the file since then
 +	 */
 +	u64 answered_by;
-+
+ 
  	/** @inval_mask: Which attributes are invalid */
  	u32 inval_mask;
- 
-@@ -165,6 +174,9 @@
+@@ -165,6 +174,12 @@
  
  			/** @direct_io_waitq: waitq for direct-io completion */
  			wait_queue_head_t direct_io_waitq;
 +
 +			/** @local_opens: Files opened by fuse_open_local() */
 +			atomic_t local_opens;
++
++			/** @pin: Has the server keep the file open for them */
++			struct fuse_file *pin;
  		};
  
  		/** @rdc: readdir cache (directory only) */
-@@ -322,6 +334,12 @@
+@@ -322,6 +337,12 @@
  
  	/** @flock: Has flock been performed on this file? */
  	bool flock:1;
@@ -1034,7 +1217,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  };
  
  struct fuse_release_args {
-@@ -414,6 +432,25 @@
+@@ -414,6 +435,25 @@
   * is destroyed, when the client device is closed and the last
   * fuse_mount is destroyed.
   */
@@ -1060,21 +1243,21 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  struct fuse_conn {
  	/**
  	 * @lock: Lock protecting:
-@@ -641,6 +678,13 @@
- 	 * or not?
- 	 */
+@@ -643,6 +683,13 @@
  	unsigned default_permissions:1;
-+
-+	/**
+ 
+ 	/**
 +	 * @caller_owns: Files have no owner of their own: whoever looks at
 +	 * one owns it, so only the owner's mode bits count and chown does
 +	 * nothing
 +	 */
 +	unsigned caller_owns:1;
- 
- 	/**
++
++	/**
  	 * @allow_other: Allow other than the mounter user to access the
-@@ -834,9 +878,10 @@
+ 	 * filesystem ?
+ 	 */
+@@ -834,9 +881,10 @@
  	return !nodeid || nodeid == FUSE_ROOT_ID;
  }
  
@@ -1086,7 +1269,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  }
  
  static inline u64 fuse_get_evict_ctr(struct fuse_conn *fc)
-@@ -913,7 +958,8 @@
+@@ -913,7 +961,8 @@
  			u64 evict_ctr);
  
  int fuse_lookup_name(struct super_block *sb, u64 nodeid, const struct qstr *name,
@@ -1096,7 +1279,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  
  /*
   * Initialize READ or READDIR request
-@@ -1053,6 +1099,8 @@
+@@ -1053,6 +1102,8 @@
  	fuse_time_to_jiffies((o)->attr_valid, (o)->attr_valid_nsec)
  
  void fuse_change_entry_timeout(struct dentry *entry, struct fuse_entry_out *o);
@@ -1105,7 +1288,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
  
  void fuse_dentry_set_epoch(struct dentry *dentry, u64 epoch);
  
-@@ -1122,6 +1170,14 @@
+@@ -1122,6 +1173,15 @@
  void fuse_update_ctime(struct inode *inode);
  
  int fuse_update_attributes(struct inode *inode, struct file *file, u32 mask);
@@ -1114,6 +1297,7 @@ diff --color -u -r a/fs/fuse/fuse_i.h b/fs/fuse/fuse_i.h
 +		       u64 attr_version);
 +void fuse_outdate(struct inode *inode);
 +int fuse_check_name(struct dentry *entry);
++void fuse_drop_pages(struct inode *inode);
 +int fuse_refresh(struct dentry *entry);
 +struct fuse_file *fuse_open_before_unlink(struct dentry *entry);
 +void fuse_release_after_unlink(struct dentry *entry, struct fuse_file *ff);
@@ -1191,6 +1375,15 @@ diff --color -u -r a/fs/fuse/inode.c b/fs/fuse/inode.c
  			struct timespec64 new_mtime = {
  				.tv_sec = attr->mtime,
  				.tv_nsec = attr->mtimensec,
+@@ -382,7 +402,7 @@
+ 		}
+ 
+ 		if (inval)
+-			invalidate_inode_pages2(inode->i_mapping);
++			fuse_drop_pages(inode);
+ 	}
+ 
+ 	if (IS_ENABLED(CONFIG_FUSE_DAX))
 @@ -1070,7 +1090,7 @@
  			goto out_err;
  
@@ -1471,7 +1664,82 @@ diff --color -u -r a/fs/dcache.c b/fs/dcache.c
 diff --color -u -r a/fs/namei.c b/fs/namei.c
 --- a/fs/namei.c
 +++ b/fs/namei.c
-@@ -5956,6 +5956,7 @@
+@@ -1569,6 +1569,13 @@
+ 		return -ELOOP;
+ 
+ 	return finish_automount(dentry->d_op->d_automount(path), path);
++}
++
++static struct dentry *mnt_enter(struct vfsmount *mnt, unsigned int flags)
++{
++	if (unlikely(real_mount(mnt)->mnt_at))
++		mnt_follow_path(mnt, flags);
++	return dget(mnt->mnt_root);
+ }
+ 
+ /*
+@@ -1605,7 +1612,7 @@
+ 				if (need_mntput)
+ 					mntput(path->mnt);
+ 				path->mnt = mounted;
+-				path->dentry = dget(mounted->mnt_root);
++				path->dentry = mnt_enter(mounted, lookup_flags);
+ 				// here we know it's positive
+ 				flags = path->dentry->d_flags;
+ 				need_mntput = true;
+@@ -1662,7 +1669,7 @@
+ 		dput(path->dentry);
+ 		mntput(path->mnt);
+ 		path->mnt = mounted;
+-		path->dentry = dget(mounted->mnt_root);
++		path->dentry = mnt_enter(mounted, 0);
+ 		return 1;
+ 	}
+ 	return 0;
+@@ -1715,6 +1722,9 @@
+ 			if (mounted) {
+ 				path->mnt = &mounted->mnt;
+ 				dentry = path->dentry = mounted->mnt.mnt_root;
++				if (unlikely(mounted->mnt_at) &&
++				    dentry->d_op->d_mounted(dentry, nd->flags) <= 0)
++					return false;
+ 				nd->state |= ND_JUMPED;
+ 				nd->next_seq = read_seqcount_begin(&dentry->d_seq);
+ 				flags = dentry->d_flags;
+@@ -2848,8 +2858,8 @@
+ 	retval = path_lookupat(&nd, flags | LOOKUP_RCU, path);
+ 	if (unlikely(retval == -ECHILD))
+ 		retval = path_lookupat(&nd, flags, path);
+-	if (unlikely(retval == -ESTALE))
+-		retval = path_lookupat(&nd, flags | LOOKUP_REVAL, path);
++	for (; retry_estale(retval, flags); retval = path_lookupat(&nd, flags, path))
++		flags |= LOOKUP_REVAL;
+ 
+ 	if (likely(!retval))
+ 		audit_inode(name, path->dentry,
+@@ -2890,8 +2900,8 @@
+ 	retval = path_parentat(&nd, flags | LOOKUP_RCU, parent);
+ 	if (unlikely(retval == -ECHILD))
+ 		retval = path_parentat(&nd, flags, parent);
+-	if (unlikely(retval == -ESTALE))
+-		retval = path_parentat(&nd, flags | LOOKUP_REVAL, parent);
++	for (; retry_estale(retval, flags); retval = path_parentat(&nd, flags, parent))
++		flags |= LOOKUP_REVAL;
+ 	if (likely(!retval)) {
+ 		*last = nd.last;
+ 		*type = nd.last_type;
+@@ -5034,8 +5044,8 @@
+ 	filp = path_openat(&nd, op, flags | LOOKUP_RCU);
+ 	if (unlikely(filp == ERR_PTR(-ECHILD)))
+ 		filp = path_openat(&nd, op, flags);
+-	if (unlikely(filp == ERR_PTR(-ESTALE)))
+-		filp = path_openat(&nd, op, flags | LOOKUP_REVAL);
++	for (; retry_estale(PTR_ERR(filp), flags); filp = path_openat(&nd, op, flags))
++		flags |= LOOKUP_REVAL;
+ 	restore_nameidata();
+ 	return filp;
+ }
+@@ -5956,6 +5966,7 @@
  {
  	struct mnt_idmap *idmap;
  	struct dentry *new_dentry;
@@ -1479,7 +1747,7 @@ diff --color -u -r a/fs/namei.c b/fs/namei.c
  	struct path old_path, new_path;
  	struct delegated_inode delegated_inode = { };
  	int how = 0;
-@@ -5979,8 +5980,10 @@
+@@ -5979,8 +5990,10 @@
  	if (error)
  		return error;
  
@@ -1490,6 +1758,253 @@ diff --color -u -r a/fs/namei.c b/fs/namei.c
  	error = PTR_ERR(new_dentry);
  	if (IS_ERR(new_dentry))
  		goto out_putpath;
+diff --color -u -r a/fs/mount.h b/fs/mount.h
+--- a/fs/mount.h
++++ b/fs/mount.h
+@@ -54,6 +54,7 @@
+ 	struct mount *mnt_parent;
+ 	struct dentry *mnt_mountpoint;
+ 	struct vfsmount mnt;
++	const char *mnt_at;		/* path of mnt_root, if it is to follow that */
+ 	union {
+ 		struct rb_node mnt_node; /* node in the ns->mounts rbtree */
+ 		struct rcu_head mnt_rcu;
+@@ -145,6 +146,7 @@
+ }
+ 
+ extern struct mount *__lookup_mnt(struct vfsmount *, struct dentry *);
++extern void mnt_follow_path(struct vfsmount *mnt, unsigned int flags);
+ 
+ extern int __legitimize_mnt(struct vfsmount *, unsigned);
+ 
+diff --color -u -r a/fs/namespace.c b/fs/namespace.c
+--- a/fs/namespace.c
++++ b/fs/namespace.c
+@@ -764,6 +764,7 @@
+ 	mnt_idmap_put(mnt_idmap(&mnt->mnt));
+ 	/* NULL if it left it behind */
+ 	kfree(mnt->mnt_cover);
++	kfree(mnt->mnt_at);
+ 	kfree_const(mnt->mnt_devname);
+ #ifdef CONFIG_SMP
+ 	free_percpu(mnt->mnt_pcp);
+@@ -1325,6 +1326,143 @@
+ 	return mnt;
+ }
+ EXPORT_SYMBOL_GPL(vfs_kern_mount);
++
++/*
++ * Most file systems do not lose a file that is in use. If others change the
++ * files as well, as on the host of a virtual machine, its name may mean another
++ * one at any time: programs replace a file rather than write to it, and a build
++ * deletes its folder and makes it again. So a mount follows its path there.
++ */
++static int mnt_remember_path(struct mount *m, struct dentry *root)
++{
++	char *buf, *path;
++
++	if (!root->d_op || !root->d_op->d_mounted || root == root->d_sb->s_root)
++		return 0;
++	buf = __getname();
++	if (!buf)
++		return -ENOMEM;
++	path = dentry_path_raw(root, buf, PATH_MAX);
++	if (!IS_ERR(path))
++		m->mnt_at = kstrdup(path + 1, GFP_KERNEL_ACCOUNT);
++	__putname(buf);
++	return IS_ERR(path) || m->mnt_at ? 0 : -ENOMEM;
++}
++
++struct left_root {
++	struct llist_node node;
++	struct dentry *root;
++};
++
++static LLIST_HEAD(left_roots);
++
++/*
++ * Others take the root of a mount without a lock. They do not sleep before they
++ * hold it, though.
++ */
++static void drop_left_roots(struct work_struct *work)
++{
++	struct left_root *left, *next;
++	struct super_block *sb;
++
++	left = llist_entry(llist_del_all(&left_roots), struct left_root, node);
++	synchronize_rcu_tasks();
++	llist_for_each_entry_safe(left, next, &left->node, node) {
++		sb = left->root->d_sb;
++		dput(left->root);
++		deactivate_super(sb);
++		kfree(left);
++	}
++}
++static DECLARE_WORK(left_roots_work, drop_left_roots);
++
++static void mnt_change_root(struct mount *m, const struct path *was,
++			    const struct path *now)
++{
++	struct left_root *left = kmalloc_obj(*left, GFP_KERNEL);
++
++	if (!left)
++		return;
++	scoped_guard(namespace_excl) {
++		if (m->mnt.mnt_root != was->dentry || !is_mounted(&m->mnt) ||
++		    m->overmount) {
++			kfree(left);
++			return;
++		}
++		scoped_guard(mount_writer)
++			m->mnt.mnt_root = dget(now->dentry);
++		if (d_is_dir(now->dentry))
++			chroot_fs_refs(was, now);
++		fsnotify_move_marks(d_inode(was->dentry), d_inode(now->dentry));
++	}
++	if (!d_is_dir(now->dentry)) {
++		fsnotify_inode(d_inode(now->dentry), FS_MODIFY);
++		fsnotify_inode(d_inode(now->dentry), FS_CLOSE_WRITE);
++	}
++	left->root = was->dentry;
++	atomic_inc(&m->mnt.mnt_sb->s_active);
++	if (llist_add(&left->node, &left_roots))
++		queue_work(system_long_wq, &left_roots_work);
++}
++
++/*
++ * Makes sure that this is a mount of what is at its path now. If there is
++ * nothing, or something of another kind, what was mounted stays.
++ */
++void mnt_follow_path(struct vfsmount *mnt, unsigned int flags)
++{
++	struct path now, was = { .mnt = mnt, .dentry = dget(mnt->mnt_root) };
++	int err;
++
++	if (was.dentry->d_op->d_mounted(was.dentry, flags))
++		goto out;
++	/* A container can change folders above, but must not lead out of them. */
++	scoped_with_kernel_creds()
++		err = vfs_path_lookup(mnt->mnt_sb->s_root, mnt,
++				      real_mount(mnt)->mnt_at,
++				      LOOKUP_NO_SYMLINKS | LOOKUP_REVAL, &now);
++	if (err)
++		goto out;
++	if (now.mnt == mnt && now.dentry != was.dentry &&
++	    !((d_inode(now.dentry)->i_mode ^ d_inode(was.dentry)->i_mode) & S_IFMT))
++		mnt_change_root(real_mount(mnt), &was, &now);
++	path_put(&now);
++out:
++	dput(was.dentry);
++}
++
++bool mnt_is_root(const struct dentry *dentry)
++{
++	struct mount *m;
++
++	guard(mount_locked_reader)();
++	for (m = dentry->d_sb->s_mounts; m; m = m->mnt_next_for_sb)
++		if (m->mnt_at && m->mnt.mnt_root == dentry && is_mounted(&m->mnt))
++			return true;
++	return false;
++}
++
++/* The same for each mount of a file system, or only those of that name. */
++void mnt_follow_paths(struct super_block *sb, const char *name)
++{
++	struct mount *last, *m = NULL;
++
++	do {
++		last = m;
++		scoped_guard(mount_locked_reader) {
++			m = last ? last->mnt_next_for_sb : sb->s_mounts;
++			while (m && (!m->mnt_at || !is_mounted(&m->mnt) ||
++				     (name && strcmp(kbasename(m->mnt_at), name))))
++				m = m->mnt_next_for_sb;
++			if (m)
++				mntget(&m->mnt);
++		}
++		if (last)
++			mntput(&last->mnt);
++		if (m)
++			mnt_follow_path(&m->mnt, 0);
++	} while (m);
++}
+ 
+ static struct mount *clone_mnt(struct mount *old, struct dentry *root,
+ 					int flag)
+@@ -1340,6 +1478,10 @@
+ 			     ~MNT_INTERNAL_FLAGS;
+ 	mnt->mnt_t_flags = old->mnt_t_flags & T_UNBINDABLE;
+ 
++	err = mnt_remember_path(mnt, root);
++	if (err)
++		goto out_free;
++
+ 	if (flag & (CL_SLAVE | CL_PRIVATE))
+ 		mnt->mnt_group_id = 0; /* not a peer of original */
+ 	else
+diff --color -u -r a/fs/notify/mark.c b/fs/notify/mark.c
+--- a/fs/notify/mark.c
++++ b/fs/notify/mark.c
+@@ -885,6 +885,39 @@
+ }
+ 
+ /*
++ * Something else is at the path of a mount now. Those who watch what was there
++ * go on with that. The caller holds both inodes, of the same super block.
++ * Whoever watched the new one before keeps that to themselves: the marks of two
++ * lists cannot be joined, so the others then stay with the old one.
++ */
++void fsnotify_move_marks(struct inode *from, struct inode *to)
++{
++	struct fsnotify_mark_connector *conn;
++	bool iref;
++
++	conn = fsnotify_grab_connector(&from->i_fsnotify_marks);
++	if (!conn)
++		return;
++	if (conn->flags & FSNOTIFY_CONN_FLAG_DESTROYING ||
++	    cmpxchg(&to->i_fsnotify_marks, NULL, conn)) {
++		spin_unlock(&conn->lock);
++		return;
++	}
++	iref = conn->flags & FSNOTIFY_CONN_FLAG_HAS_IREF;
++	if (iref)
++		fsnotify_get_inode_ref(to);
++	conn->obj = to;
++	to->i_fsnotify_mask = from->i_fsnotify_mask;
++	from->i_fsnotify_mask = 0;
++	rcu_assign_pointer(from->i_fsnotify_marks, NULL);
++	spin_unlock(&conn->lock);
++
++	fsnotify_set_children_dentry_flags(to);
++	if (iref)
++		fsnotify_put_inode_ref(from);
++}
++
++/*
+  * Add mark into proper place in given list of marks. These marks may be used
+  * for the fsnotify backend to determine which event types should be delivered
+  * to which group and for which inodes. These marks are ordered according to
+diff --color -u -r a/fs/stat.c b/fs/stat.c
+--- a/fs/stat.c
++++ b/fs/stat.c
+@@ -282,6 +282,7 @@
+ 	CLASS(fd_raw, f)(fd);
+ 	if (fd_empty(f))
+ 		return -EBADF;
++	current->found_name = NULL; /* This file, whatever its name is. */
+ 	return vfs_getattr(&fd_file(f)->f_path, stat, STATX_BASIC_STATS, 0);
+ }
+ 
+@@ -324,6 +325,7 @@
+ 	CLASS(fd_raw, f)(fd);
+ 	if (fd_empty(f))
+ 		return -EBADF;
++	current->found_name = NULL; /* This file, whatever its name is. */
+ 	return vfs_statx_path(&fd_file(f)->f_path, flags, stat, request_mask);
+ }
+ 
 diff --color -u -r a/include/linux/fs.h b/include/linux/fs.h
 --- a/include/linux/fs.h
 +++ b/include/linux/fs.h
@@ -1504,7 +2019,7 @@ diff --color -u -r a/include/linux/fs.h b/include/linux/fs.h
 diff --color -u -r a/include/linux/sched.h b/include/linux/sched.h
 --- a/include/linux/sched.h	2026-12-23 13:15:17
 +++ b/include/linux/sched.h	2026-12-23 20:52:34
-@@ -871,6 +871,13 @@
+@@ -871,6 +871,15 @@
  	unsigned long			wakee_flip_decay_ts;
  	struct task_struct		*last_wakee;
  
@@ -1514,10 +2029,74 @@ diff --color -u -r a/include/linux/sched.h b/include/linux/sched.h
 +
 +	/* The last name that was looked up on virtio-fs. Only to compare: it may be freed. */
 +	const struct dentry		*found_name;
++	/* How often in a row a lookup began again because of ESTALE */
++	unsigned int			stale_tries;
 +
  	/*
  	 * recent_used_cpu is initially set as the last CPU used by a task
  	 * that wakes affine another task. Waker/wakee relationships can
+diff --color -u -r a/include/linux/dcache.h b/include/linux/dcache.h
+--- a/include/linux/dcache.h
++++ b/include/linux/dcache.h
+@@ -175,6 +175,12 @@
+ 	struct dentry *(*d_real)(struct dentry *, enum d_real_type type);
+ 	bool (*d_unalias_trylock)(const struct dentry *);
+ 	void (*d_unalias_unlock)(const struct dentry *);
++	/*
++	 * Whether the root of a mount is still what is at its path: positive if so,
++	 * negative if nobody can tell now. Set if others change the files as well,
++	 * see mnt_follow_path().
++	 */
++	int (*d_mounted)(struct dentry *, unsigned int);
+ } ____cacheline_aligned;
+ 
+ /*
+diff --color -u -r a/include/linux/fsnotify_backend.h b/include/linux/fsnotify_backend.h
+--- a/include/linux/fsnotify_backend.h
++++ b/include/linux/fsnotify_backend.h
+@@ -888,6 +888,7 @@
+ extern __u32 fsnotify_conn_mask(struct fsnotify_mark_connector *conn);
+ /* Calculate mask of events for a list of marks */
+ extern void fsnotify_recalc_mask(struct fsnotify_mark_connector *conn);
++extern void fsnotify_move_marks(struct inode *from, struct inode *to);
+ extern void fsnotify_init_mark(struct fsnotify_mark *mark,
+ 			       struct fsnotify_group *group);
+ /* Find mark belonging to given group in the list of marks */
+diff --color -u -r a/include/linux/mount.h b/include/linux/mount.h
+--- a/include/linux/mount.h
++++ b/include/linux/mount.h
+@@ -74,6 +74,8 @@
+ extern void mnt_drop_write_file(struct file *file);
+ extern void mntput(struct vfsmount *mnt);
+ extern struct vfsmount *mntget(struct vfsmount *mnt);
++extern void mnt_follow_paths(struct super_block *sb, const char *name);
++extern bool mnt_is_root(const struct dentry *dentry);
+ extern void mnt_make_shortterm(struct vfsmount *mnt);
+ extern struct vfsmount *mnt_clone_internal(const struct path *path);
+ extern bool __mnt_is_readonly(const struct vfsmount *mnt);
+diff --color -u -r a/include/linux/namei.h b/include/linux/namei.h
+--- a/include/linux/namei.h
++++ b/include/linux/namei.h
+@@ -208,13 +208,18 @@
+  *
+  * Check to see if the error code was -ESTALE, and then determine whether
+  * to retry the call based on whether "flags" already has LOOKUP_REVAL set.
++ * As the name may be given to one file after another, that is not the end.
+  *
+  * Returns true if the caller should try the operation again.
+  */
+ static inline bool
+ retry_estale(const long error, const unsigned int flags)
+ {
+-	return unlikely(error == -ESTALE && !(flags & LOOKUP_REVAL));
++	if (likely(error != -ESTALE))
++		return false;
++	if (!(flags & LOOKUP_REVAL))
++		current->stale_tries = 0;
++	return current->stale_tries++ < 20;
+ }
+ 
+ #endif /* _LINUX_NAMEI_H */
 diff --color -u -r a/kernel/sched/fair.c b/kernel/sched/fair.c
 --- a/kernel/sched/fair.c	2026-12-23 13:15:17
 +++ b/kernel/sched/fair.c	2026-12-23 20:52:34

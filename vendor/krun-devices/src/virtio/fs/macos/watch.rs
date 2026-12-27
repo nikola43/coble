@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, OsStr};
 use std::fs::File;
+use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -42,10 +43,14 @@ pub fn set_roots(roots: BTreeMap<(i32, u64), PathBuf>) {
     }
 }
 
-/// Whether the guest may have cached something in this folder. Counts as noticing a change, so
-/// call it for every change before passing it on.
+/// Whether the guest may have cached something in this folder, or watches it. Counts as noticing a
+/// change, so call it for every change before passing it on.
 pub fn changed_in(dev: i32, ino: u64) -> bool {
     CHANGES.fetch_add(1, Ordering::AcqRel);
+    // One that was deleted and made again is mounted before the guest has looked at it.
+    if is_root(dev, ino) {
+        return true;
+    }
     let key = InodeAltKey { ino, dev };
     let shares = SHARES.read().unwrap();
     let mut shares = shares.iter().filter_map(Weak::upgrade);
@@ -76,6 +81,36 @@ pub(super) fn is_below_root(dev: i32, folder: &File) -> bool {
     };
     let path = Path::new(OsStr::from_bytes(path.to_bytes()));
     res == 0 && roots.any(|(_, root)| path.starts_with(root))
+}
+
+/// Where a file is now. macOS answers this also for what others must not open, as in the trash.
+pub(super) fn path_of(number: &CStr) -> io::Result<PathBuf> {
+    let mut wanted = libc::attrlist {
+        bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+        reserved: 0,
+        commonattr: libc::ATTR_CMN_FULLPATH,
+        volattr: 0,
+        dirattr: 0,
+        fileattr: 0,
+        forkattr: 0,
+    };
+    // The size of it all, where the path is, its length, the path.
+    let mut answer = [0u8; 12 + libc::PATH_MAX as usize];
+    // Safe because the call writes at most that many bytes, and all of these live longer.
+    let res = unsafe {
+        libc::getattrlist(
+            number.as_ptr(),
+            (&raw mut wanted).cast(),
+            answer.as_mut_ptr().cast(),
+            answer.len(),
+            0,
+        )
+    };
+    if res < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let path = CStr::from_bytes_until_nul(&answer[12..]).map_err(io::Error::other)?;
+    Ok(Path::new(OsStr::from_bytes(path.to_bytes())).into())
 }
 
 pub(super) fn add_share(inodes: Weak<Inodes>) {
