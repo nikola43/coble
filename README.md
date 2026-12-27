@@ -173,9 +173,22 @@ never wakes the engine.
 
 ## Install
 
-There is no download yet: Coble is built from source. You need Rust, the `docker` command with the
-Compose plugin, and, for the first build only, any running Docker engine (the Linux part is built
-in a container).
+You need a Mac with Apple silicon, macOS 26 or later, and the `docker` command:
+`brew install docker docker-compose`.
+
+**Download** [the newest release](https://github.com/nikola43/coble/releases/latest), unpack it and move
+`Coble.app` to Applications. It is not notarized by Apple yet, so macOS refuses to open it until you
+run this once, if you trust it:
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Coble.app
+```
+
+Then open it and press **Start Engine**. To update, quit the app, run
+`/Applications/Coble.app/Contents/MacOS/coble down`, and replace it. Images and volumes stay.
+
+**Or build it yourself.** For that you also need Rust and, for the first build only, any running Docker
+engine (the Linux part is built in a container).
 
 ```sh
 brew install docker docker-compose
