@@ -97,6 +97,8 @@ checks: ten a second here, one a second in the rows called *article*.
 
 **Where OrbStack is ahead:** databases with a single client, starting many tiny programs for amd64,
 deleting many files in a folder of the Mac, small web requests, and the processor at rest with Kubernetes on.
+Since that measurement, a fix made the first look at many files of the Mac slower, because Coble no longer trusts
+a name that may have changed: 20,000 files take about 0.12 s, 0.06 s with OrbStack. Looking again is as fast as before.
 OrbStack 2.3.0 is a big step: with 2.2.5, three days earlier, `docker run` took 0.31 s on this Mac.
 
 
